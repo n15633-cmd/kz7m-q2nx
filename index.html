@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#171022">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="禮品幫手">
+<meta name="description" content="">
+<title>禮品與預算小幫手</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="offline-banner" class="hidden">離線／顯示上次資料</div>
+
+<div class="app" id="app">
+  <div id="view-gifts"></div>
+  <div id="view-budget" class="hidden"></div>
+</div>
+
+<div class="tabbar" id="tabbar">
+  <button id="tab-gifts" class="active">🎁 禮品庫存</button>
+  <button id="tab-budget">💰 管錢<span id="pending-badge" class="hidden"></span></button>
+</div>
+
+<div id="modal-root"></div>
+<script src="app.js"></script>
+</body>
+</html>
