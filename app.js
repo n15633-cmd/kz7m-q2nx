@@ -29,8 +29,8 @@ const safeStorage = {
   },
 };
 
-const STATE_CACHE_KEY = 'cache:v2';
-const LEGACY_CACHE_KEYS = ['cache'];
+const STATE_CACHE_KEY = 'cache:v3';
+const LEGACY_CACHE_KEYS = ['cache', 'cache:v2'];
 
 function writeStateCache(snapshot) {
   safeStorage.set(STATE_CACHE_KEY, JSON.stringify(snapshot));
@@ -184,7 +184,7 @@ function compressImage(file) {
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        const maxSide = 1280;
+        const maxSide = 2000;
         let width = img.width;
         let height = img.height;
         if (width > maxSide || height > maxSide) {
@@ -200,7 +200,7 @@ function compressImage(file) {
         canvas.width = width;
         canvas.height = height;
         canvas.getContext('2d').drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
         const comma = dataUrl.indexOf(',');
         resolve({ base64: dataUrl.slice(comma + 1), mime: 'image/jpeg' });
       };
@@ -1191,108 +1191,113 @@ function openAllocationNoteModal(alloc) {
 }
 
 // ---------- Budget tab ----------
-function sumAll(field) {
-  return state.summary.budget.categories.reduce((s, c) => s + c[field], 0);
+function fmtDashMoney(prefix, value, fractionDigits) {
+  if (value == null || value === '' || Number.isNaN(Number(value))) return prefix + '—';
+  if (fractionDigits != null) {
+    return prefix + Number(value).toLocaleString('zh-TW', {
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits,
+    });
+  }
+  return prefix + fmtMoney(value);
 }
 
-function renderStorageUsage() {
-  const { used_bytes, limit_bytes } = state.storage;
-  if (!limit_bytes) return '';
-  const pct = Math.min(100, Math.round((used_bytes / limit_bytes) * 100));
-  const usedKb = Math.round(used_bytes / 1024);
-  const limitKb = Math.round(limit_bytes / 1024);
-  return `
-    <div class="card">
-      <div class="row between"><strong>資料儲存空間</strong><span class="muted">${usedKb}KB ／ ${limitKb}KB</span></div>
-      <div style="margin-top:8px;height:8px;border-radius:999px;background:var(--surface-2);overflow:hidden;">
-        <div style="width:${pct}%;height:100%;background:${pct >= 90 ? 'var(--danger)' : 'var(--accent)'};"></div>
-      </div>
-    </div>
-  `;
+function receiptSrc(expense) {
+  return expense._imageDataUrl || expense._imageUrl || '';
+}
+
+function applyReceiptImage(expense, image) {
+  if (!image || image.image_pending) {
+    expense._imagePending = !!(image && image.image_pending);
+    return;
+  }
+  expense._imagePending = false;
+  if (image.image_base64) {
+    expense._imageDataUrl = 'data:' + (image.image_mime || 'image/jpeg') + ';base64,' + image.image_base64;
+  } else if (image.image_url) {
+    expense._imageUrl = image.image_url;
+  }
+}
+
+async function loadExpenseImage(expense) {
+  if (!expense || !expense.has_receipt_image) return;
+  if (receiptSrc(expense) || expense._imageTried) return;
+  expense._imageTried = true;
+  try {
+    const image = await callServer('expense.getImage', { id: expense.id });
+    applyReceiptImage(expense, image);
+  } catch (err) {
+    expense._imagePending = false;
+  }
+}
+
+function openLightbox(src) {
+  const root = document.getElementById('lightbox');
+  const img = document.getElementById('lightbox-img');
+  if (!root || !img || !src) return;
+  img.src = src;
+  root.classList.remove('hidden');
+}
+
+function closeLightbox() {
+  const root = document.getElementById('lightbox');
+  const img = document.getElementById('lightbox-img');
+  if (img) img.removeAttribute('src');
+  if (root) root.classList.add('hidden');
 }
 
 function renderBudgetView() {
   const view = $('#view-budget');
-  const budget = state.summary.budget;
-  const totalRemainingTwd = sumAll('remaining_twd');
-  const rateSet = budget.rate_is_set;
-  const totalRemainingUsd = rateSet ? totalRemainingTwd / budget.exchange_rate : null;
+  const budget = state.summary.budget || {};
+  const remainingTwd = budget.remaining_twd;
+  const remainingUsd = budget.remaining_usd;
 
-  const budgetRows = budget.categories.map((c) => `
-    <div class="list-item row between">
-      <div>
-        <div>${escapeHtml(c.category)}</div>
-        <div class="muted">預算 NT$${fmtMoney(c.amount_twd)} ・ 已花 NT$${fmtMoney(c.spent_twd)}</div>
+  const expenseRows = state.expenses.map((e) => {
+    const title = e.merchant ? e.merchant : (e.amount ? ((e.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(e.amount)) : '收據');
+    const thumb = receiptSrc(e)
+      ? `<img class="receipt-thumb" alt="收據" src="${escapeHtml(receiptSrc(e))}" data-open-receipt="${e.id}">`
+      : (e.has_receipt_image ? `<div class="receipt-thumb receipt-thumb-placeholder" data-open-receipt="${e.id}">📷</div>` : '');
+    const amountText = e.amount ? ((e.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(e.amount)) : '—';
+    return `
+    <div class="list-item expense-row" data-expense-row="${e.id}">
+      ${thumb}
+      <div class="grow expense-row-main" style="cursor:pointer;">
+        <div>${escapeHtml(title)}</div>
+        <div class="muted">${escapeHtml(e.date || '')}${e.time ? ' ' + escapeHtml(e.time) : ''}${e.note ? ' ・ ' + escapeHtml(e.note) : ''}</div>
       </div>
       <div class="row">
-        <div class="pill">剩 NT$${fmtMoney(c.remaining_twd)}</div>
-        <button class="ghost" data-del-budget="${escapeHtml(c.category)}">✕</button>
-      </div>
-    </div>
-  `).join('') || '<div class="muted">尚未設定任何預算</div>';
-
-  const categories = distinctCategories().length ? distinctCategories() : ['禮品', '餐飲', '交通', '其他'];
-  const chipCategories = Array.from(new Set([...categories, '禮品', '餐飲', '交通', '其他']));
-  if (!ui.expenseCategory) ui.expenseCategory = chipCategories[0];
-
-  const expenseRows = state.expenses.map((e) => `
-    <div class="list-item row between" data-expense-row="${e.id}" style="cursor:pointer;">
-      <div>
-        <div>${e.merchant ? escapeHtml(e.merchant) : escapeHtml(e.category)}${e.has_receipt_image ? ' 📷' : ''}</div>
-        <div class="muted">${escapeHtml(e.category)}${e.note ? '・ ' + escapeHtml(e.note) : ''} ・ ${escapeHtml(e.date)}${e.time ? ' ' + escapeHtml(e.time) : ''}</div>
-      </div>
-      <div class="row">
-        <div>${e.currency === 'USD' ? 'US$' : 'NT$'}${fmtMoney(e.amount)}</div>
+        <div>${amountText}</div>
         <button class="ghost" data-del-expense="${e.id}">✕</button>
       </div>
-    </div>
-  `).join('') || '<div class="muted">尚無支出紀錄</div>';
+    </div>`;
+  }).join('') || '<div class="muted">尚無支出紀錄</div>';
 
+  const today = new Date().toISOString().slice(0, 10);
   view.innerHTML = `
     <h2>💰 管錢</h2>
     <div class="card">
       <div class="muted">剩餘預算</div>
-      <div class="big-number">NT$${fmtMoney(totalRemainingTwd)}</div>
-      ${rateSet
-        ? `<div class="sub-number">US$${totalRemainingUsd.toFixed(2)}</div>`
-        : `<div class="badge-unset">尚未設定匯率</div>`}
+      <div class="big-number">${fmtDashMoney('NT$', remainingTwd)}</div>
+      <div class="sub-number">${fmtDashMoney('US$', remainingUsd, 2)}</div>
     </div>
-
-    <div class="card">
-      <div class="row between"><strong>匯率設定</strong></div>
-      <div class="muted" style="margin:6px 0;">1 美元 = 多少台幣？</div>
-      <div class="row">
-        <input id="rate-input" type="number" inputmode="decimal" placeholder="32" value="${budget.exchange_rate != null ? budget.exchange_rate : ''}">
-        <button id="save-rate-btn">儲存</button>
-      </div>
-      ${!rateSet ? '<div class="badge-unset" style="margin-top:8px;">尚未設定匯率</div>' : ''}
-    </div>
-
-    <div class="card">
-      <div class="row between"><strong>預算分類</strong><button class="secondary" id="add-budget-btn">＋ 新增分類</button></div>
-      ${budgetRows}
-    </div>
-
-    ${renderStorageUsage()}
 
     <div class="card">
       <strong>快速記帳</strong>
       <form id="expense-form">
+        <div class="row" style="margin-top:10px;">
+          <button type="button" class="grow" id="receipt-photo-btn">📸 拍照／收據</button>
+        </div>
         <label>金額</label>
         <div class="row">
-          <input name="amount" type="number" inputmode="decimal" min="0" step="0.01" required class="grow">
+          <input name="amount" type="number" inputmode="decimal" min="0" step="0.01" class="grow">
           <button type="button" class="chip ${ui.expenseCurrency === 'TWD' ? 'selected' : ''}" data-cur="TWD">TWD</button>
           <button type="button" class="chip ${ui.expenseCurrency === 'USD' ? 'selected' : ''}" data-cur="USD">USD</button>
-        </div>
-        <label>分類</label>
-        <div class="chip-row" id="expense-category-chips">
-          ${chipCategories.map((c) => `<button type="button" class="chip ${c === ui.expenseCategory ? 'selected' : ''}" data-cat="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')}
         </div>
         <button type="submit" style="width:100%;margin-top:14px;">送出</button>
         <button type="button" class="ghost" id="toggle-expense-details" style="width:100%;margin-top:8px;">${ui.expenseDetailsOpen ? '▲ 收合收據明細' : '▾ 新增收據明細（選填）'}</button>
         <div id="expense-details-section" class="${ui.expenseDetailsOpen ? '' : 'hidden'}">
           <label>日期</label>
-          <input name="date" type="date" value="${new Date().toISOString().slice(0, 10)}">
+          <input name="date" type="date" value="${today}">
           <label>時間（選填）</label>
           <input name="time" type="time">
           <label>商家 / 店名（選填）</label>
@@ -1304,8 +1309,6 @@ function renderBudgetView() {
           <label>品項明細（選填）</label>
           <div id="quick-items"></div>
           <button type="button" class="secondary" id="quick-add-item" style="margin-top:8px;">＋ 新增品項</button>
-          <label>收據照片（選填）</label>
-          <input type="file" accept="image/jpeg,image/png,image/heic,image/heif,image/webp" capture="environment" id="quick-photo">
         </div>
       </form>
     </div>
@@ -1316,46 +1319,33 @@ function renderBudgetView() {
     </div>
   `;
 
-  $('#save-rate-btn').addEventListener('click', async () => {
-    const val = Number($('#rate-input').value);
-    await callServer('settings.set', { exchange_rate: val || null });
-    await refreshAndRender();
-  });
-
-  $('#add-budget-btn').addEventListener('click', () => {
-    const category = prompt('分類名稱？');
-    if (!category) return;
-    const amountStr = prompt('預算金額（TWD）？');
-    const amount = Number(amountStr);
-    if (!amount) return;
-    callServer('budget.set', { category, amount_twd: amount }).then(refreshAndRender);
-  });
-
-  $$('[data-del-budget]').forEach((btn) => btn.addEventListener('click', async () => {
-    if (!confirm(`刪除分類「${btn.dataset.delBudget}」？`)) return;
-    await callServer('budget.delete', { category: btn.dataset.delBudget });
-    await refreshAndRender();
-  }));
-
-  $$('[data-del-expense]').forEach((btn) => btn.addEventListener('click', async (ev) => {
+  $$('[data-del-expense]', view).forEach((btn) => btn.addEventListener('click', async (ev) => {
     ev.stopPropagation();
     if (!confirm('刪除此筆支出？')) return;
     await callServer('expense.delete', { id: btn.dataset.delExpense });
     await refreshAndRender();
   }));
 
-  $$('[data-expense-row]').forEach((row) => row.addEventListener('click', () => {
-    const expense = state.expenses.find((e) => String(e.id) === row.dataset.expenseRow);
-    if (expense) openExpenseDetailModal(expense);
+  $$('[data-expense-row]', view).forEach((row) => {
+    const main = row.querySelector('.expense-row-main');
+    if (main) main.addEventListener('click', () => {
+      const expense = state.expenses.find((e) => String(e.id) === row.dataset.expenseRow);
+      if (expense) openExpenseDetailModal(expense);
+    });
+  });
+  $$('[data-open-receipt]', view).forEach((el) => el.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const expense = state.expenses.find((e) => String(e.id) === el.dataset.openReceipt);
+    if (!expense) return;
+    await loadExpenseImage(expense);
+    const src = receiptSrc(expense);
+    if (src) openLightbox(src);
+    else openExpenseDetailModal(expense);
   }));
 
-  $$('[data-cur]').forEach((btn) => btn.addEventListener('click', () => {
+  $$('[data-cur]', view).forEach((btn) => btn.addEventListener('click', () => {
     ui.expenseCurrency = btn.dataset.cur;
-    $$('[data-cur]').forEach((b) => b.classList.toggle('selected', b === btn));
-  }));
-  $$('[data-cat]').forEach((btn) => btn.addEventListener('click', () => {
-    ui.expenseCategory = btn.dataset.cat;
-    $$('[data-cat]').forEach((b) => b.classList.toggle('selected', b === btn));
+    $$('[data-cur]', view).forEach((b) => b.classList.toggle('selected', b === btn));
   }));
 
   const toggleDetailsBtn = $('#toggle-expense-details');
@@ -1368,31 +1358,69 @@ function renderBudgetView() {
 
   wireItemRows($('#quick-items'), 'quick-add-item');
 
-  $('#expense-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
+  async function submitExpense(extra) {
+    const form = $('#expense-form');
+    const fd = new FormData(form);
     const payload = {
-      amount: Number(fd.get('amount')),
       currency: ui.expenseCurrency,
-      category: ui.expenseCategory,
       date: fd.get('date') || undefined,
       time: fd.get('time') || undefined,
       merchant: fd.get('merchant') || undefined,
       location: fd.get('location') || undefined,
       note: fd.get('note') || undefined,
     };
+    const amount = Number(fd.get('amount'));
+    if (amount > 0) payload.amount = amount;
     const items = readItemRows($('#quick-items'));
     if (items.length) payload.items = items;
-    const photoInput = $('#quick-photo');
-    if (photoInput && photoInput.files[0]) {
-      const { base64, mime } = await compressImage(photoInput.files[0]);
-      payload.receipt_image_base64 = base64;
-      payload.receipt_image_mime = mime;
+    if (extra) Object.assign(payload, extra);
+    if (!payload.amount && !(payload.items && payload.items.length) && !payload.receipt_image_base64) {
+      showToast('請輸入金額或先拍一張收據');
+      return null;
     }
-    await callServer('expense.create', payload);
+    const created = await callServer('expense.create', payload);
+    return created;
+  }
+
+  $('#receipt-photo-btn').addEventListener('click', () => {
+    const input = document.getElementById('receipt-capture');
+    if (!input) return;
+    input.value = '';
+    input.click();
+  });
+
+  $('#expense-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const created = await submitExpense();
+    if (!created) return;
     ui.expenseCurrency = 'TWD';
     ui.expenseDetailsOpen = false;
     await refreshAndRender();
+    if (created.amount === 0) {
+      const row = state.expenses.find((x) => x.id === created.id);
+      if (row) openExpenseDetailModal(row, true);
+    }
+  });
+
+  state.expenses.filter((e) => e.has_receipt_image && !receiptSrc(e)).forEach((e) => {
+    loadExpenseImage(e).then(() => {
+      const img = document.querySelector('[data-open-receipt="' + e.id + '"]');
+      const src = receiptSrc(e);
+      if (!img || !src) return;
+      if (img.tagName === 'IMG') img.src = src;
+      else {
+        const next = document.createElement('img');
+        next.className = 'receipt-thumb';
+        next.alt = '收據';
+        next.src = src;
+        next.dataset.openReceipt = e.id;
+        img.replaceWith(next);
+        next.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          openLightbox(src);
+        });
+      }
+    });
   });
 }
 
@@ -1443,18 +1471,9 @@ function readItemRows(container) {
 async function openExpenseDetailModal(expense, startInEdit) {
   const editMode = !!startInEdit;
 
-  if (expense.has_receipt_image && expense._imageUrl === undefined) {
+  if (expense.has_receipt_image && !receiptSrc(expense) && !expense._imageTried) {
     openModal('<div class="muted">載入收據照片中…</div>');
-    try {
-      const image = await callServer('expense.getImage', { id: expense.id });
-      // image_url is a Drive thumbnailLink: short-lived, so it's fetched
-      // fresh each time the modal opens rather than cached long-term.
-      expense._imageUrl = image.image_pending ? null : image.image_url;
-      expense._imagePending = !!image.image_pending;
-    } catch (err) {
-      expense._imageUrl = null;
-      expense._imagePending = false;
-    }
+    await loadExpenseImage(expense);
   }
 
   const itemsTotal = expense.items.reduce((s, it) => s + it.amount, 0);
@@ -1470,13 +1489,13 @@ async function openExpenseDetailModal(expense, startInEdit) {
       : '<div class="muted">沒有品項明細</div>';
 
     openModal(`
-      <h3>${expense.merchant ? escapeHtml(expense.merchant) : escapeHtml(expense.category)}</h3>
-      <div class="muted">${escapeHtml(expense.category)} ・ ${escapeHtml(expense.date)}${expense.time ? ' ' + escapeHtml(expense.time) : ''}</div>
+      <h3>${expense.merchant ? escapeHtml(expense.merchant) : (expense.amount ? escapeHtml((expense.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(expense.amount)) : '收據')}</h3>
+      <div class="muted">${escapeHtml(expense.date || '')}${expense.time ? ' ' + escapeHtml(expense.time) : ''}</div>
       ${expense.location ? `<div class="muted">📍 ${escapeHtml(expense.location)}</div>` : ''}
       <div class="big-number" style="margin-top:10px;">${expense.currency === 'USD' ? 'US$' : 'NT$'}${fmtMoney(expense.amount)}</div>
       ${expense.items.length ? `<div style="margin-top:10px;">${itemRowsHtml}${itemsTotal !== expense.amount ? `<div class="muted" style="margin-top:4px;">品項小計：${fmtMoney(itemsTotal)}</div>` : ''}</div>` : ''}
       ${expense.note ? `<div class="muted" style="margin-top:10px;">備註：${escapeHtml(expense.note)}</div>` : ''}
-      ${expense._imageUrl ? `<img src="${escapeHtml(expense._imageUrl)}" id="receipt-thumb" style="width:100%;max-height:300px;object-fit:contain;background:#000;border-radius:12px;margin-top:12px;cursor:zoom-in;">` : ''}
+      ${receiptSrc(expense) ? `<img src="${escapeHtml(receiptSrc(expense))}" id="receipt-thumb" class="receipt-full" alt="收據">` : ''}
       ${expense._imagePending ? '<div class="muted" style="margin-top:10px;">照片處理中，稍後重新整理</div>' : ''}
       <div class="row" style="margin-top:16px;">
         <button class="grow" id="edit-expense-btn">編輯</button>
@@ -1493,13 +1512,7 @@ async function openExpenseDetailModal(expense, startInEdit) {
       await refreshAndRender();
     });
     const thumb = $('#receipt-thumb');
-    if (thumb) thumb.addEventListener('click', () => {
-      openModal(`
-        <img src="${escapeHtml(expense._imageUrl)}" style="width:100%;border-radius:12px;">
-        <button class="secondary" id="close-lightbox" style="width:100%;margin-top:12px;">關閉</button>
-      `);
-      $('#close-lightbox').addEventListener('click', () => openExpenseDetailModal(expense));
-    });
+    if (thumb) thumb.addEventListener('click', () => openLightbox(receiptSrc(expense)));
     return;
   }
 
@@ -1512,11 +1525,6 @@ async function openExpenseDetailModal(expense, startInEdit) {
         <button type="button" class="chip edit-cur ${expense.currency === 'TWD' ? 'selected' : ''}" data-cur="TWD">TWD</button>
         <button type="button" class="chip edit-cur ${expense.currency === 'USD' ? 'selected' : ''}" data-cur="USD">USD</button>
       </div>
-      <label>分類</label>
-      <input name="category" list="category-suggestions-expense" value="${escapeHtml(expense.category)}">
-      <datalist id="category-suggestions-expense">
-        ${distinctCategories().map((c) => `<option value="${escapeHtml(c)}">`).join('')}
-      </datalist>
       <label>日期</label>
       <input name="date" type="date" value="${escapeHtml(expense.date)}">
       <label>時間</label>
@@ -1531,7 +1539,7 @@ async function openExpenseDetailModal(expense, startInEdit) {
       <div id="edit-items"></div>
       <button type="button" class="secondary" id="edit-add-item" style="margin-top:8px;">＋ 新增品項</button>
       <label>收據照片</label>
-      ${expense._imageUrl ? `<img src="${escapeHtml(expense._imageUrl)}" style="width:100%;max-height:200px;object-fit:contain;background:#000;border-radius:12px;margin-bottom:8px;">` : ''}
+      ${receiptSrc(expense) ? `<img src="${escapeHtml(receiptSrc(expense))}" class="receipt-full" alt="收據" id="edit-receipt-preview">` : ''}
       ${expense._imagePending ? '<div class="muted" style="margin-bottom:8px;">照片處理中，稍後重新整理</div>' : ''}
       <input type="file" accept="image/jpeg,image/png,image/heic,image/heif,image/webp" capture="environment" id="edit-photo">
       <div class="row" style="margin-top:16px;">
@@ -1555,7 +1563,6 @@ async function openExpenseDetailModal(expense, startInEdit) {
     const payload = {
       id: expense.id,
       currency: editCurrency,
-      category: fd.get('category'),
       date: fd.get('date'),
       time: fd.get('time') || null,
       merchant: fd.get('merchant'),
@@ -1594,6 +1601,50 @@ $('#tab-budget').addEventListener('click', () => { ui.tab = 'budget'; render(); 
   ui.openDays = loadOpenDays();
   loadDesiredTicks();
   wireGiftsViewDelegation();
+  const lightbox = document.getElementById('lightbox');
+  if (lightbox && lightbox.dataset.wired !== '1') {
+    lightbox.dataset.wired = '1';
+    lightbox.addEventListener('click', (e) => {
+      if (e.target.id === 'lightbox' || e.target.id === 'lightbox-close') closeLightbox();
+    });
+  }
+  const capture = document.getElementById('receipt-capture');
+  if (capture && capture.dataset.wired !== '1') {
+    capture.dataset.wired = '1';
+    capture.addEventListener('change', async () => {
+      if (!capture.files || !capture.files[0]) return;
+      try {
+        showToast('正在上傳收據…');
+        const { base64, mime } = await compressImage(capture.files[0]);
+        const form = document.getElementById('expense-form');
+        const fd = form ? new FormData(form) : new FormData();
+        const payload = {
+          currency: ui.expenseCurrency,
+          date: fd.get('date') || undefined,
+          time: fd.get('time') || undefined,
+          merchant: fd.get('merchant') || undefined,
+          location: fd.get('location') || undefined,
+          note: fd.get('note') || undefined,
+          receipt_image_base64: base64,
+          receipt_image_mime: mime,
+        };
+        const amount = Number(fd.get('amount'));
+        if (amount > 0) payload.amount = amount;
+        const created = await callServer('expense.create', payload);
+        await refreshAndRender();
+        const row = state.expenses.find((x) => x.id === created.id);
+        if (row) {
+          row._imageDataUrl = 'data:' + mime + ';base64,' + base64;
+          const needsAmount = !created.amount;
+          openExpenseDetailModal(row, needsAmount);
+        }
+      } catch (err) {
+        showToast(err && err.message ? err.message : '上傳失敗，請再試一次');
+      } finally {
+        capture.value = '';
+      }
+    });
+  }
   refreshAndRender()
     .then(() => scheduleTickFlush(0))
     .catch((err) => console.error(err));
