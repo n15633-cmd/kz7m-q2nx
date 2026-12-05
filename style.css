@@ -10,6 +10,22 @@
   --success: #4fd1a0;
   --radius: 16px;
   --tap: 48px;
+  --safe-top: 0px;
+  --safe-bottom: 0px;
+  --tab-gifts: #c9b8ff;
+  --tab-money: #e0d07a;
+}
+@supports (top: constant(safe-area-inset-top)) {
+  :root {
+    --safe-top: constant(safe-area-inset-top);
+    --safe-bottom: constant(safe-area-inset-bottom);
+  }
+}
+@supports (top: env(safe-area-inset-top)) {
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
 }
 
 * { box-sizing: border-box; }
@@ -24,8 +40,8 @@ html, body {
 }
 
 body {
-  padding-bottom: calc(72px + env(safe-area-inset-bottom));
-  padding-top: env(safe-area-inset-top);
+  padding-top: 0;
+  padding-bottom: calc(88px + var(--safe-bottom));
 }
 
 h1, h2, h3 { margin: 0 0 8px; }
@@ -83,7 +99,15 @@ label {
 .app {
   max-width: 480px;
   margin: 0 auto;
-  padding: 16px;
+  padding: calc(var(--safe-top) + 22px) 16px 16px;
+}
+
+#view-gifts > h2,
+#view-budget > h2 {
+  margin: 2px 0 14px;
+  padding-top: 4px;
+  font-size: 22px;
+  line-height: 1.3;
 }
 
 .card {
@@ -136,21 +160,45 @@ label {
   position: fixed;
   bottom: 0; left: 0; right: 0;
   display: flex;
-  background: var(--surface);
+  gap: 8px;
+  background: #1c152c;
   border-top: 1px solid var(--surface-2);
-  padding-bottom: env(safe-area-inset-bottom);
+  padding: 8px 10px calc(8px + var(--safe-bottom));
   z-index: 50;
 }
 .tabbar button {
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
   background: transparent;
-  color: var(--text-dim);
-  border-radius: 0;
-  font-size: 15px;
-  min-height: 64px;
+  color: #8a7eaa;
+  border-radius: 14px;
+  font-size: 17px;
+  font-weight: 600;
+  min-height: 58px;
+  padding: 6px 8px;
   position: relative;
 }
-.tabbar button.active { color: var(--accent); }
+.tabbar .tab-ico {
+  font-size: 22px;
+  line-height: 1;
+  display: block;
+}
+.tabbar .tab-label {
+  font-size: 17px;
+  line-height: 1.25;
+}
+.tabbar button.tab-gifts.active {
+  background: rgba(155, 122, 255, 0.28);
+  color: var(--tab-gifts);
+}
+.tabbar button.tab-budget.active {
+  background: rgba(200, 168, 56, 0.24);
+  color: var(--tab-money);
+}
 
 .hidden { display: none !important; }
 
@@ -221,15 +269,15 @@ label {
   color: white;
   text-align: center;
   font-size: 14px;
-  padding: 8px 12px calc(8px + env(safe-area-inset-top)) 12px;
-  padding-top: calc(8px + env(safe-area-inset-top));
+  padding: 8px 12px;
+  padding-top: calc(8px + var(--safe-top));
 }
 
 /* ---------- Pending-write badge on the 管錢 tab ---------- */
 #pending-badge {
   position: absolute;
-  top: 8px;
-  right: calc(50% - 28px);
+  top: 4px;
+  right: 16%;
   min-width: 18px;
   height: 18px;
   border-radius: 999px;
@@ -265,3 +313,27 @@ label {
 .attendee-list { max-height: 240px; overflow-y: auto; background: var(--surface); border-radius: 12px; padding: 6px 10px; }
 .check { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 0; color: var(--text); font-size: 15px; }
 .check input { width: 22px; min-height: 22px; height: 22px; }
+
+/* ---------- Save-error toast ---------- */
+#app-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(92px + var(--safe-bottom));
+  transform: translateX(-50%) translateY(12px);
+  max-width: calc(100% - 32px);
+  background: var(--danger);
+  color: white;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 10px 16px;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  z-index: 80;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+#app-toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

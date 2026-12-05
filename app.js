@@ -171,12 +171,9 @@ const state = {
 const ui = {
   tab: 'gifts',
   categoryFilter: '',
-  recipientMode: false,
   expenseCurrency: 'TWD',
   expenseCategory: '',
   expenseDetailsOpen: false,
-  notesOpen: false,
-  groupByUnit: false,
   openDays: {},
   openGiftId: null,
 };
@@ -216,6 +213,7 @@ function compressImage(file) {
 }
 
 async function loadAll() {
+  let persist = false;
   try {
     const [s, summary] = await Promise.all([callServer('state', {}), callServer('summary', {})]);
     state.gifts = s.gifts;
@@ -226,20 +224,309 @@ async function loadAll() {
     state.recipients = s.recipients || [];
     state.meetings = s.meetings || [];
     state.summary = summary;
-    writeStateCache(state);
     hideOfflineBanner();
     flushQueue();
+    persist = true;
   } catch (err) {
     const parsed = readStateCache();
-    if (parsed) Object.assign(state, parsed);
+    if (parsed) {
+      Object.assign(state, parsed);
+      persist = true;
+    }
     showOfflineBanner();
   }
+  syncAckedFromServer();
+  applyDesiredTicksToState();
+  if (persist) writeStateCache(state);
   updatePendingBadge();
 }
 
 async function refreshAndRender() {
   await loadAll();
   render();
+}
+
+const TICK_QUEUE_KEY = 'tick-desired:v1';
+const desiredGiven = new Map();
+const ackedGiven = new Map();
+let tickFlushTimer = null;
+let tickFlushing = false;
+let toastTimer = null;
+
+function showToast(msg) {
+  let el = document.getElementById('app-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'app-toast';
+    el.setAttribute('role', 'status');
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function updateTickIdleFlag() {
+  let pending = 0;
+  desiredGiven.forEach((given, id) => {
+    if ((ackedGiven.has(id) ? ackedGiven.get(id) : null) !== given) pending += 1;
+  });
+  window.__tickPending = pending;
+  window.__tickFlushing = tickFlushing;
+  window.__tickFlushIdle = !tickFlushing && pending === 0;
+}
+
+function persistDesiredTicks() {
+  const obj = {};
+  desiredGiven.forEach((given, id) => { obj[id] = given; });
+  safeStorage.set(TICK_QUEUE_KEY, JSON.stringify(obj));
+  updateTickIdleFlag();
+}
+
+function loadDesiredTicks() {
+  desiredGiven.clear();
+  try {
+    const raw = safeStorage.get(TICK_QUEUE_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    Object.keys(obj).forEach((id) => desiredGiven.set(id, !!obj[id]));
+  } catch (e) { /* ignore broken queue */ }
+}
+
+function syncAckedFromServer() {
+  const seen = new Set();
+  (state.recipients || []).forEach((r) => {
+    (r.allocations || []).forEach((a) => {
+      if (!a || !a.id || seen.has(a.id)) return;
+      seen.add(a.id);
+      const serverGiven = !!a.given;
+      if (desiredGiven.has(a.id)) {
+        if (desiredGiven.get(a.id) === serverGiven) {
+          desiredGiven.delete(a.id);
+          ackedGiven.set(a.id, serverGiven);
+        }
+      } else {
+        ackedGiven.set(a.id, serverGiven);
+      }
+    });
+  });
+  persistDesiredTicks();
+}
+
+function applyDesiredTicksToState() {
+  desiredGiven.forEach((given, id) => { setAllocGiven(id, given); });
+}
+
+function eachAllocation(id, fn) {
+  (state.recipients || []).forEach((r) => {
+    (r.allocations || []).forEach((a) => { if (a.id === id) fn(a); });
+  });
+  (state.gifts || []).forEach((g) => {
+    (g.allocations || []).forEach((a) => { if (a.id === id) fn(a); });
+  });
+}
+
+function setAllocGiven(id, given) {
+  const found = [];
+  eachAllocation(id, (a) => found.push(a));
+  if (!found.length) return 0;
+  const prev = !!found[0].given;
+  if (prev === !!given) return 0;
+  const qty = Number(found[0].quantity) || 0;
+  found.forEach((a) => { a.given = !!given; });
+  const giftId = found[0].gift_id;
+  const g = ((state.summary && state.summary.gifts) || []).find((x) => x.id === giftId);
+  if (g) {
+    const delta = given ? qty : -qty;
+    g.given_count = (g.given_count || 0) + delta;
+    g.pending_count = (g.pending_count || 0) - delta;
+  }
+  return given ? qty : -qty;
+}
+
+function sameTickIds(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((id) => b.indexOf(id) !== -1);
+}
+
+function applyTickButtons(ids, given) {
+  document.querySelectorAll('[data-tick]').forEach((btn) => {
+    const bIds = String(btn.dataset.tick || '').split(',').filter(Boolean);
+    if (!sameTickIds(bIds, ids)) return;
+    btn.dataset.given = given ? '1' : '0';
+    btn.classList.toggle('on', given);
+    btn.textContent = given ? '✓' : '';
+    const line = btn.closest('.gift-line');
+    if (line) line.classList.toggle('is-given', given);
+  });
+}
+
+function summaryRowsFromState() {
+  const rows = (state.summary.gifts || []).map((g) => {
+    const inHand = Math.max(0, g.quantity - g.given_count);
+    return { id: g.id, total: g.quantity, given: g.given_count, pending: g.pending_count, inHand, spare: g.remaining };
+  });
+  const tot = rows.reduce((s, r) => ({
+    total: s.total + r.total, given: s.given + r.given, pending: s.pending + r.pending,
+    inHand: s.inHand + r.inHand, spare: s.spare + r.spare,
+  }), { total: 0, given: 0, pending: 0, inHand: 0, spare: 0 });
+  return { rows, tot };
+}
+
+function patchSummaryTableDom() {
+  const table = document.querySelector('#view-gifts .gift-table');
+  if (!table) return;
+  const { rows, tot } = summaryRowsFromState();
+  rows.forEach((r) => {
+    const tr = table.querySelector('tr[data-gift-row="' + r.id + '"]');
+    if (!tr) return;
+    const tds = tr.children;
+    const pendingEl = tds[0] && tds[0].querySelector('.muted.small');
+    if (pendingEl) pendingEl.textContent = '待送 ' + r.pending;
+    if (tds[2]) tds[2].textContent = r.given;
+    if (tds[3]) tds[3].innerHTML = '<strong>' + r.inHand + '</strong>';
+    if (tds[4]) {
+      tds[4].textContent = r.spare;
+      tds[4].className = r.spare <= 0 ? 'spare-zero' : 'spare-ok';
+    }
+  });
+  const foot = table.querySelector('tfoot tr');
+  if (foot && foot.children.length >= 5) {
+    foot.children[1].textContent = tot.total;
+    foot.children[2].textContent = tot.given;
+    foot.children[3].textContent = tot.inHand;
+    foot.children[4].textContent = tot.spare;
+  }
+}
+
+function patchDayCountLabels() {
+  const meetings = state.meetings || [];
+  const dated = meetings.filter((m) => m.date);
+  const dates = Array.from(new Set(dated.map((m) => m.date)));
+  dates.forEach((date) => {
+    const dayMeetings = dated.filter((m) => m.date === date);
+    const people = new Set();
+    dayMeetings.forEach((m) => (m.attendees || []).forEach((n) => people.add(n)));
+    const c = pieceCounts(Array.from(people));
+    const el = document.querySelector('.day[data-day="' + date + '"] [data-day-counts]');
+    if (el) el.textContent = dayMeetings.length + ' 項行程 ・ 待送 ' + c.pending + ' ／ 已送 ' + c.given;
+  });
+  const scheduled = new Set();
+  meetings.forEach((m) => (m.attendees || []).forEach((n) => scheduled.add(n)));
+  const unschedNames = (state.recipients || []).map((r) => r.name).filter((n) => !scheduled.has(n));
+  const uc = pieceCounts(unschedNames);
+  const uel = document.querySelector('.day[data-day="__unscheduled"] [data-day-counts]');
+  if (uel) uel.textContent = '待送 ' + uc.pending + ' ／ 已送 ' + uc.given;
+}
+
+function onTickTap(btn) {
+  const ids = String(btn.dataset.tick || '').split(',').filter(Boolean);
+  if (!ids.length) return;
+  const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  const next = btn.dataset.given !== '1';
+  ids.forEach((id) => {
+    desiredGiven.set(id, next);
+    setAllocGiven(id, next);
+  });
+  persistDesiredTicks();
+  applyTickButtons(ids, next);
+  patchSummaryTableDom();
+  patchDayCountLabels();
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.__lastTickVisualMs = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
+      });
+    });
+  }
+  scheduleTickFlush();
+}
+
+function scheduleTickFlush(delay) {
+  const ms = delay == null ? 80 : delay;
+  clearTimeout(tickFlushTimer);
+  tickFlushTimer = setTimeout(() => { flushTicks().catch((err) => console.error(err)); }, ms);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function rawCallRetry(action, params, attempts) {
+  let last = null;
+  const n = attempts || 3;
+  for (let i = 0; i < n; i++) {
+    try {
+      return await rawCall(action, params);
+    } catch (err) {
+      last = err;
+      await sleep(400 * Math.pow(2, i));
+    }
+  }
+  throw last;
+}
+
+async function flushTicks() {
+  if (tickFlushing) return;
+  tickFlushing = true;
+  try {
+    while (true) {
+      const batch = [];
+      desiredGiven.forEach((given, id) => {
+        const acked = ackedGiven.has(id) ? ackedGiven.get(id) : null;
+        if (acked !== given) batch.push({ id, given });
+      });
+      if (!batch.length) break;
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i];
+        if (desiredGiven.get(item.id) !== item.given) continue;
+        const action = item.given ? 'allocation.give' : 'allocation.undo';
+        await rawCallRetry(action, { id: item.id }, 3);
+        ackedGiven.set(item.id, item.given);
+        if (desiredGiven.get(item.id) === item.given) desiredGiven.delete(item.id);
+      }
+      persistDesiredTicks();
+    }
+  } catch (err) {
+    const revertIds = [];
+    desiredGiven.forEach((given, id) => {
+      const acked = ackedGiven.has(id) ? !!ackedGiven.get(id) : !given;
+      if (acked !== given) {
+        setAllocGiven(id, acked);
+        revertIds.push(id);
+        desiredGiven.delete(id);
+        if (ackedGiven.has(id)) ackedGiven.set(id, acked);
+      }
+    });
+    persistDesiredTicks();
+    if (revertIds.length) {
+      const groups = [];
+      document.querySelectorAll('[data-tick]').forEach((btn) => {
+        const ids = String(btn.dataset.tick || '').split(',').filter(Boolean);
+        if (ids.some((id) => revertIds.indexOf(id) !== -1)) {
+          const given = ids.every((id) => {
+            if (ackedGiven.has(id)) return ackedGiven.get(id);
+            const found = [];
+            eachAllocation(id, (a) => found.push(a));
+            return found.length ? !!found[0].given : false;
+          });
+          applyTickButtons(ids, given);
+        }
+      });
+      patchSummaryTableDom();
+      patchDayCountLabels();
+      showToast('儲存失敗，已還原勾選');
+    }
+  } finally {
+    tickFlushing = false;
+    updateTickIdleFlag();
+    let leftover = false;
+    desiredGiven.forEach((given, id) => {
+      if ((ackedGiven.has(id) ? ackedGiven.get(id) : null) !== given) leftover = true;
+    });
+    if (leftover) scheduleTickFlush(200);
+  }
 }
 
 function fmtMoney(n) {
@@ -452,11 +739,12 @@ function renderMeeting(m) {
 
 function sectionHtml(key, title, countsText, inner, defaultOpen) {
   const stored = ui.openDays[key];
-  const open = stored === undefined ? defaultOpen : stored;
+  const open = stored === undefined ? !!defaultOpen : stored;
+  if (stored === undefined && defaultOpen) ui.openDays[key] = true;
   return `
     <div class="card day" data-day="${escapeHtml(key)}">
       <div class="row between day-head" data-toggle-day="${escapeHtml(key)}">
-        <div><strong>${escapeHtml(title)}</strong><div class="muted small">${countsText}</div></div>
+        <div><strong>${escapeHtml(title)}</strong><div class="muted small" data-day-counts="${escapeHtml(key)}">${countsText}</div></div>
         <span class="muted">${open ? '▲' : '▾'}</span>
       </div>
       <div class="${open ? '' : 'hidden'}" style="margin-top:8px;">${inner}</div>
@@ -496,93 +784,68 @@ function renderScheduleByDay() {
   return sections + unsched;
 }
 
-function renderScheduleByUnit() {
-  const names = (state.recipients || []).map((r) => r.name);
-  const groups = new Map();
-  names.forEach((n) => {
-    const r = recipientByName(n);
-    const u = unitOf(r);
-    if (!groups.has(u)) groups.set(u, []);
-    groups.get(u).push(n);
-  });
-  const keys = Array.from(groups.keys()).sort((a, b) => unitSortKey(a) - unitSortKey(b) || (a < b ? -1 : 1));
-  return keys.map((u) => {
-    const list = groups.get(u);
-    const c = pieceCounts(list);
-    const cards = list.map((n) => renderAttendeeCard(n, recipientByName(n))).join('');
-    if (isNamedUnit(u)) {
-      return sectionHtml(`unit:${u}`, u, `待送 ${c.pending} ／ 已送 ${c.given}`, cards, true);
+function wireGiftsViewDelegation() {
+  const view = $('#view-gifts');
+  if (!view || view.dataset.wired === '1') return;
+  view.dataset.wired = '1';
+  view.addEventListener('click', (e) => {
+    const tick = e.target.closest('[data-tick]');
+    if (tick && view.contains(tick)) {
+      e.preventDefault();
+      e.stopPropagation();
+      onTickTap(tick);
+      return;
     }
-    return `<div style="margin-top:8px;">${cards}</div>`;
-  }).join('');
+    const editR = e.target.closest('[data-edit-recipient]');
+    if (editR && view.contains(editR)) {
+      openRecipientModal(editR.dataset.editRecipient);
+      return;
+    }
+    const editM = e.target.closest('[data-edit-meeting]');
+    if (editM && view.contains(editM)) {
+      const m = (state.meetings || []).find((x) => x.id === editM.dataset.editMeeting);
+      if (m) openMeetingModal(m);
+      return;
+    }
+    const fab = e.target.closest('#add-gift-fab');
+    if (fab && view.contains(fab)) {
+      openGiftFormModal();
+      return;
+    }
+    const giftRow = e.target.closest('[data-gift-row]');
+    if (giftRow && view.contains(giftRow)) {
+      openGiftDetail(giftRow.dataset.giftRow);
+      return;
+    }
+    const dayHead = e.target.closest('[data-toggle-day]');
+    if (dayHead && view.contains(dayHead)) {
+      const key = dayHead.dataset.toggleDay;
+      const section = dayHead.closest('.day');
+      if (!section) return;
+      const body = section.lastElementChild;
+      const nowOpen = body.classList.contains('hidden');
+      body.classList.toggle('hidden', !nowOpen);
+      dayHead.lastElementChild.textContent = nowOpen ? '▲' : '▾';
+      ui.openDays[key] = nowOpen;
+      saveOpenDays();
+    }
+  });
 }
 
 function renderGiftsView() {
   const view = $('#view-gifts');
-  const schedule = ui.groupByUnit ? renderScheduleByUnit() : renderScheduleByDay();
+  const schedule = renderScheduleByDay();
+  saveOpenDays();
 
   view.innerHTML = `
     <h2>🎁 禮品庫存</h2>
     ${renderSummaryTable()}
 
-    <div class="card">
-      <div class="row between" id="notes-toggle" style="cursor:pointer;">
-        <strong>備註／筆記</strong>
-        <span class="muted">${ui.notesOpen ? '▲ 收合' : '▾ 展開'}</span>
-      </div>
-      <div id="notes-section" class="${ui.notesOpen ? '' : 'hidden'}" style="margin-top:10px;">
-        <textarea id="app-notes-input" placeholder="任何提醒事項、清單…">${escapeHtml(state.settings.app_notes || '')}</textarea>
-        <button id="save-notes-btn" style="width:100%;margin-top:8px;">儲存</button>
-      </div>
-    </div>
-
-    <div class="row" style="margin:6px 0 10px;">
-      <button class="grow ${ui.groupByUnit ? 'secondary' : ''}" id="mode-day">依日期</button>
-      <button class="grow ${ui.groupByUnit ? '' : 'secondary'}" id="mode-unit">依單位</button>
-      <button class="secondary" id="add-meeting-btn">＋行程</button>
-    </div>
-
     ${schedule || '<div class="card muted">還沒有行程或名單。</div>'}
 
     <button class="fab" id="add-gift-fab">＋</button>
   `;
-
-  $('#notes-toggle').addEventListener('click', () => { ui.notesOpen = !ui.notesOpen; render(); });
-  $('#save-notes-btn').addEventListener('click', async () => {
-    await callServer('settings.set', { app_notes: $('#app-notes-input').value });
-    await refreshAndRender();
-  });
-  $('#mode-day').addEventListener('click', () => { ui.groupByUnit = false; render(); });
-  $('#mode-unit').addEventListener('click', () => { ui.groupByUnit = true; render(); });
-  $('#add-meeting-btn').addEventListener('click', () => openMeetingModal(null));
-  $('#add-gift-fab').addEventListener('click', () => openGiftFormModal());
-
-  $$('[data-gift-row]', view).forEach((tr) => tr.addEventListener('click', () => openGiftDetail(tr.dataset.giftRow)));
-  $$('[data-toggle-day]', view).forEach((el) => el.addEventListener('click', () => {
-    const key = el.dataset.toggleDay;
-    const section = el.closest('.day');
-    const body = section.lastElementChild;
-    const nowOpen = body.classList.contains('hidden');
-    body.classList.toggle('hidden', !nowOpen);
-    el.lastElementChild.textContent = nowOpen ? '▲' : '▾';
-    ui.openDays[key] = nowOpen;
-    saveOpenDays();
-  }));
-  $$('[data-tick]', view).forEach((btn) => btn.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    btn.disabled = true;
-    const action = btn.dataset.given === '1' ? 'allocation.undo' : 'allocation.give';
-    const ids = String(btn.dataset.tick || '').split(',').filter(Boolean);
-    await Promise.all(ids.map((id) => callServer(action, { id })));
-    await refreshAndRender();
-  }));
-  $$('[data-edit-recipient]', view).forEach((btn) => btn.addEventListener('click', () => {
-    openRecipientModal(btn.dataset.editRecipient);
-  }));
-  $$('[data-edit-meeting]', view).forEach((btn) => btn.addEventListener('click', () => {
-    const m = (state.meetings || []).find((x) => x.id === btn.dataset.editMeeting);
-    if (m) openMeetingModal(m);
-  }));
+  wireGiftsViewDelegation();
 }
 
 function openGiftDetail(giftId) {
@@ -1329,5 +1592,9 @@ $('#tab-budget').addEventListener('click', () => { ui.tab = 'budget'; render(); 
 
 (function init() {
   ui.openDays = loadOpenDays();
-  refreshAndRender().catch((err) => console.error(err));
+  loadDesiredTicks();
+  wireGiftsViewDelegation();
+  refreshAndRender()
+    .then(() => scheduleTickFlush(0))
+    .catch((err) => console.error(err));
 })();
