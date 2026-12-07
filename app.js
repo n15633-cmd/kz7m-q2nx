@@ -173,10 +173,12 @@ const ui = {
   categoryFilter: '',
   expenseCurrency: 'TWD',
   expenseCategory: '',
-  expenseDetailsOpen: false,
+  expenseTag: '',
   openDays: {},
   openGiftId: null,
 };
+
+const EXPENSE_TAGS = ['早餐', '午餐', '晚餐', '飲料', '點心', '禮品', '紀念品', '交通', '住宿', '雜支'];
 
 function compressImage(file) {
   return new Promise((resolve, reject) => {
@@ -1246,6 +1248,37 @@ function closeLightbox() {
   if (root) root.classList.add('hidden');
 }
 
+function expenseLabel(expense) {
+  const tag = String((expense && (expense.tag || expense.note)) || '').trim();
+  if (tag) return tag;
+  if (expense && expense.merchant) return expense.merchant;
+  if (expense && expense.amount) return (expense.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(expense.amount);
+  return '收據';
+}
+
+function tagChipsHtml(selected) {
+  return `<div class="tag-chip-row" role="group" aria-label="標籤">${EXPENSE_TAGS.map((tag) => {
+    const on = selected === tag;
+    return `<button type="button" class="tag-chip${on ? ' selected' : ''}" data-expense-tag="${escapeHtml(tag)}" aria-pressed="${on ? 'true' : 'false'}">${escapeHtml(tag)}</button>`;
+  }).join('')}</div>`;
+}
+
+function wireTagChips(root, getSelected, setSelected) {
+  if (!root) return;
+  $$('[data-expense-tag]', root).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tag = btn.getAttribute('data-expense-tag');
+      const next = getSelected() === tag ? '' : tag;
+      setSelected(next);
+      $$('[data-expense-tag]', root).forEach((b) => {
+        const on = b.getAttribute('data-expense-tag') === next;
+        b.classList.toggle('selected', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    });
+  });
+}
+
 function renderBudgetView() {
   const view = $('#view-budget');
   const budget = state.summary.budget || {};
@@ -1253,17 +1286,19 @@ function renderBudgetView() {
   const remainingUsd = budget.remaining_usd;
 
   const expenseRows = state.expenses.map((e) => {
-    const title = e.merchant ? e.merchant : (e.amount ? ((e.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(e.amount)) : '收據');
+    const title = expenseLabel(e);
     const thumb = receiptSrc(e)
       ? `<img class="receipt-thumb" alt="收據" src="${escapeHtml(receiptSrc(e))}" data-open-receipt="${e.id}">`
       : (e.has_receipt_image ? `<div class="receipt-thumb receipt-thumb-placeholder" data-open-receipt="${e.id}">📷</div>` : '');
     const amountText = e.amount ? ((e.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(e.amount)) : '—';
+    const tag = String(e.tag || e.note || '').trim();
+    const showNote = tag && tag !== title;
     return `
     <div class="list-item expense-row" data-expense-row="${e.id}">
       ${thumb}
       <div class="grow expense-row-main" style="cursor:pointer;">
         <div>${escapeHtml(title)}</div>
-        <div class="muted">${escapeHtml(e.date || '')}${e.time ? ' ' + escapeHtml(e.time) : ''}${e.note ? ' ・ ' + escapeHtml(e.note) : ''}</div>
+        <div class="muted">${escapeHtml(e.date || '')}${e.time ? ' ' + escapeHtml(e.time) : ''}${showNote ? ' ・ ' + escapeHtml(tag) : ''}</div>
       </div>
       <div class="row">
         <div>${amountText}</div>
@@ -1272,7 +1307,6 @@ function renderBudgetView() {
     </div>`;
   }).join('') || '<div class="muted">尚無支出紀錄</div>';
 
-  const today = new Date().toISOString().slice(0, 10);
   view.innerHTML = `
     <h2>💰 管錢</h2>
     <div class="card">
@@ -1284,8 +1318,9 @@ function renderBudgetView() {
     <div class="card">
       <strong>快速記帳</strong>
       <form id="expense-form">
-        <div class="row" style="margin-top:10px;">
-          <button type="button" class="grow" id="receipt-photo-btn">📸 拍照／收據</button>
+        ${tagChipsHtml(ui.expenseTag)}
+        <div class="row" style="margin-top:12px;">
+          <button type="button" class="grow" id="receipt-photo-btn">📸 拍照收據</button>
         </div>
         <label>金額</label>
         <div class="row">
@@ -1294,22 +1329,6 @@ function renderBudgetView() {
           <button type="button" class="chip ${ui.expenseCurrency === 'USD' ? 'selected' : ''}" data-cur="USD">USD</button>
         </div>
         <button type="submit" style="width:100%;margin-top:14px;">送出</button>
-        <button type="button" class="ghost" id="toggle-expense-details" style="width:100%;margin-top:8px;">${ui.expenseDetailsOpen ? '▲ 收合收據明細' : '▾ 新增收據明細（選填）'}</button>
-        <div id="expense-details-section" class="${ui.expenseDetailsOpen ? '' : 'hidden'}">
-          <label>日期</label>
-          <input name="date" type="date" value="${today}">
-          <label>時間（選填）</label>
-          <input name="time" type="time">
-          <label>商家 / 店名（選填）</label>
-          <input name="merchant" placeholder="商家名稱">
-          <label>地點（選填）</label>
-          <input name="location" placeholder="地址或地點">
-          <label>備註（選填）</label>
-          <input name="note" placeholder="備註">
-          <label>品項明細（選填）</label>
-          <div id="quick-items"></div>
-          <button type="button" class="secondary" id="quick-add-item" style="margin-top:8px;">＋ 新增品項</button>
-        </div>
       </form>
     </div>
 
@@ -1348,31 +1367,17 @@ function renderBudgetView() {
     $$('[data-cur]', view).forEach((b) => b.classList.toggle('selected', b === btn));
   }));
 
-  const toggleDetailsBtn = $('#toggle-expense-details');
-  const detailsSection = $('#expense-details-section');
-  if (toggleDetailsBtn) toggleDetailsBtn.addEventListener('click', () => {
-    ui.expenseDetailsOpen = !ui.expenseDetailsOpen;
-    detailsSection.classList.toggle('hidden', !ui.expenseDetailsOpen);
-    toggleDetailsBtn.textContent = ui.expenseDetailsOpen ? '▲ 收合收據明細' : '▾ 新增收據明細（選填）';
-  });
-
-  wireItemRows($('#quick-items'), 'quick-add-item');
+  wireTagChips(view, () => ui.expenseTag, (tag) => { ui.expenseTag = tag; });
 
   async function submitExpense(extra) {
     const form = $('#expense-form');
     const fd = new FormData(form);
     const payload = {
       currency: ui.expenseCurrency,
-      date: fd.get('date') || undefined,
-      time: fd.get('time') || undefined,
-      merchant: fd.get('merchant') || undefined,
-      location: fd.get('location') || undefined,
-      note: fd.get('note') || undefined,
     };
+    if (ui.expenseTag) payload.note = ui.expenseTag;
     const amount = Number(fd.get('amount'));
     if (amount > 0) payload.amount = amount;
-    const items = readItemRows($('#quick-items'));
-    if (items.length) payload.items = items;
     if (extra) Object.assign(payload, extra);
     if (!payload.amount && !(payload.items && payload.items.length) && !payload.receipt_image_base64) {
       showToast('請輸入金額或先拍一張收據');
@@ -1394,7 +1399,7 @@ function renderBudgetView() {
     const created = await submitExpense();
     if (!created) return;
     ui.expenseCurrency = 'TWD';
-    ui.expenseDetailsOpen = false;
+    ui.expenseTag = '';
     await refreshAndRender();
     if (created.amount === 0) {
       const row = state.expenses.find((x) => x.id === created.id);
@@ -1489,12 +1494,12 @@ async function openExpenseDetailModal(expense, startInEdit) {
       : '<div class="muted">沒有品項明細</div>';
 
     openModal(`
-      <h3>${expense.merchant ? escapeHtml(expense.merchant) : (expense.amount ? escapeHtml((expense.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(expense.amount)) : '收據')}</h3>
+      <h3>${escapeHtml(expenseLabel(expense))}</h3>
       <div class="muted">${escapeHtml(expense.date || '')}${expense.time ? ' ' + escapeHtml(expense.time) : ''}</div>
       ${expense.location ? `<div class="muted">📍 ${escapeHtml(expense.location)}</div>` : ''}
       <div class="big-number" style="margin-top:10px;">${expense.currency === 'USD' ? 'US$' : 'NT$'}${fmtMoney(expense.amount)}</div>
       ${expense.items.length ? `<div style="margin-top:10px;">${itemRowsHtml}${itemsTotal !== expense.amount ? `<div class="muted" style="margin-top:4px;">品項小計：${fmtMoney(itemsTotal)}</div>` : ''}</div>` : ''}
-      ${expense.note ? `<div class="muted" style="margin-top:10px;">備註：${escapeHtml(expense.note)}</div>` : ''}
+      ${expense.note && expense.note !== expenseLabel(expense) ? `<div class="muted" style="margin-top:10px;">${escapeHtml(expense.note)}</div>` : ''}
       ${receiptSrc(expense) ? `<img src="${escapeHtml(receiptSrc(expense))}" id="receipt-thumb" class="receipt-full" alt="收據">` : ''}
       ${expense._imagePending ? '<div class="muted" style="margin-top:10px;">照片處理中，稍後重新整理</div>' : ''}
       <div class="row" style="margin-top:16px;">
@@ -1519,7 +1524,8 @@ async function openExpenseDetailModal(expense, startInEdit) {
   openModal(`
     <h3>編輯支出</h3>
     <form id="expense-edit-form">
-      <label>金額（留空則以品項加總計算）</label>
+      ${tagChipsHtml(EXPENSE_TAGS.includes(expense.note) ? expense.note : (EXPENSE_TAGS.includes(expense.tag) ? expense.tag : ''))}
+      <label>金額</label>
       <input name="total" type="number" inputmode="decimal" step="0.01" value="${expense.amount}">
       <div class="row">
         <button type="button" class="chip edit-cur ${expense.currency === 'TWD' ? 'selected' : ''}" data-cur="TWD">TWD</button>
@@ -1533,8 +1539,7 @@ async function openExpenseDetailModal(expense, startInEdit) {
       <input name="merchant" value="${escapeHtml(expense.merchant || '')}">
       <label>地點</label>
       <input name="location" value="${escapeHtml(expense.location || '')}">
-      <label>備註</label>
-      <input name="note" value="${escapeHtml(expense.note || '')}">
+      <input type="hidden" name="note" id="edit-expense-note" value="${escapeHtml(expense.note || '')}">
       <label>品項明細</label>
       <div id="edit-items"></div>
       <button type="button" class="secondary" id="edit-add-item" style="margin-top:8px;">＋ 新增品項</button>
@@ -1550,6 +1555,12 @@ async function openExpenseDetailModal(expense, startInEdit) {
   `);
 
   let editCurrency = expense.currency;
+  let editTag = EXPENSE_TAGS.includes(expense.note) ? expense.note : (EXPENSE_TAGS.includes(expense.tag) ? expense.tag : (expense.note || ''));
+  wireTagChips(document.getElementById('expense-edit-form'), () => editTag, (tag) => {
+    editTag = tag;
+    const noteInput = document.getElementById('edit-expense-note');
+    if (noteInput) noteInput.value = tag;
+  });
   wireItemRows($('#edit-items'), 'edit-add-item', expense.items);
   $$('.edit-cur').forEach((btn) => btn.addEventListener('click', () => {
     editCurrency = btn.dataset.cur;
@@ -1620,17 +1631,14 @@ $('#tab-budget').addEventListener('click', () => { ui.tab = 'budget'; render(); 
         const fd = form ? new FormData(form) : new FormData();
         const payload = {
           currency: ui.expenseCurrency,
-          date: fd.get('date') || undefined,
-          time: fd.get('time') || undefined,
-          merchant: fd.get('merchant') || undefined,
-          location: fd.get('location') || undefined,
-          note: fd.get('note') || undefined,
           receipt_image_base64: base64,
           receipt_image_mime: mime,
         };
+        if (ui.expenseTag) payload.note = ui.expenseTag;
         const amount = Number(fd.get('amount'));
         if (amount > 0) payload.amount = amount;
         const created = await callServer('expense.create', payload);
+        ui.expenseTag = '';
         await refreshAndRender();
         const row = state.expenses.find((x) => x.id === created.id);
         if (row) {

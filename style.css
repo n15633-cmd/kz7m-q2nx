@@ -156,6 +156,34 @@ label {
 }
 .chip.selected { border-color: var(--accent); background: var(--accent-2); color: white; }
 
+.tag-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 2px;
+}
+.tag-chip {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 2px solid rgba(255, 255, 255, 0.12);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 10px 14px;
+  font-size: 16px;
+  line-height: 1.2;
+  font-weight: 600;
+  min-height: 44px;
+  min-width: 4.5em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.tag-chip.selected {
+  border-color: var(--accent);
+  background: var(--accent-2);
+  color: #fff;
+}
+
 .tabbar {
   position: fixed;
   bottom: 0; left: 0; right: 0;
