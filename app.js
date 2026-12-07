@@ -241,9 +241,6 @@ async function loadAll() {
   }
   syncAckedFromServer();
   applyDesiredTicksToState();
-  rebuildPackingCountMapFromState();
-  syncAckedFromServerPacking();
-  applyDesiredPackingToState();
   if (persist) writeStateCache(state);
   updatePendingBadge();
 }
