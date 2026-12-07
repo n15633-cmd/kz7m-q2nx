@@ -171,7 +171,7 @@ const state = {
 const ui = {
   tab: 'gifts',
   categoryFilter: '',
-  expenseCurrency: 'TWD',
+  expenseCurrency: 'USD',
   expenseCategory: '',
   expenseTag: '',
   openDays: {},
@@ -1204,6 +1204,39 @@ function fmtDashMoney(prefix, value, fractionDigits) {
   return prefix + fmtMoney(value);
 }
 
+function fmtTwdMoney(value) {
+  if (value == null || value === '' || Number.isNaN(Number(value))) return 'NT$—';
+  const n = Number(value);
+  const whole = Math.abs(n - Math.round(n)) < 1e-9;
+  return 'NT$' + n.toLocaleString('zh-TW', {
+    minimumFractionDigits: whole ? 0 : 2,
+    maximumFractionDigits: whole ? 0 : 2,
+  });
+}
+
+function currentExchangeRate() {
+  const budget = (state.summary && state.summary.budget) || {};
+  const settings = state.settings || {};
+  const rate = budget.exchange_rate != null ? budget.exchange_rate : settings.exchange_rate;
+  const n = Number(rate);
+  return n > 0 ? n : null;
+}
+
+function amountsInBoth(currency, amount) {
+  if (amount == null || amount === '' || Number(amount) === 0 || Number.isNaN(Number(amount))) {
+    return { usd: null, twd: null };
+  }
+  const n = Number(amount);
+  const rate = currentExchangeRate();
+  if (currency === 'USD') return { usd: n, twd: rate != null ? n * rate : null };
+  return { usd: rate != null ? n / rate : null, twd: n };
+}
+
+function moneyPairHtml(usd, twd, kind) {
+  const cls = kind === 'remain' ? 'remain-pair' : 'money-pair';
+  return `<div class="${cls}"><span class="money-usd">${fmtDashMoney('US$', usd, 2)}</span><span class="money-twd">${fmtTwdMoney(twd)}</span></div>`;
+}
+
 function receiptSrc(expense) {
   return expense._imageDataUrl || expense._imageUrl || '';
 }
@@ -1290,7 +1323,8 @@ function renderBudgetView() {
     const thumb = receiptSrc(e)
       ? `<img class="receipt-thumb" alt="收據" src="${escapeHtml(receiptSrc(e))}" data-open-receipt="${e.id}">`
       : (e.has_receipt_image ? `<div class="receipt-thumb receipt-thumb-placeholder" data-open-receipt="${e.id}">📷</div>` : '');
-    const amountText = e.amount ? ((e.currency === 'USD' ? 'US$' : 'NT$') + fmtMoney(e.amount)) : '—';
+    const both = amountsInBoth(e.currency, e.amount);
+    const amountText = moneyPairHtml(both.usd, both.twd);
     const tag = String(e.tag || e.note || '').trim();
     const showNote = tag && tag !== title;
     return `
@@ -1311,8 +1345,7 @@ function renderBudgetView() {
     <h2>💰 管錢</h2>
     <div class="card">
       <div class="muted">剩餘預算</div>
-      <div class="big-number">${fmtDashMoney('NT$', remainingTwd)}</div>
-      <div class="sub-number">${fmtDashMoney('US$', remainingUsd, 2)}</div>
+      ${moneyPairHtml(remainingUsd, remainingTwd, 'remain')}
     </div>
 
     <div class="card">
@@ -1325,8 +1358,8 @@ function renderBudgetView() {
         <label>金額</label>
         <div class="row">
           <input name="amount" type="number" inputmode="decimal" min="0" step="0.01" class="grow">
-          <button type="button" class="chip ${ui.expenseCurrency === 'TWD' ? 'selected' : ''}" data-cur="TWD">TWD</button>
           <button type="button" class="chip ${ui.expenseCurrency === 'USD' ? 'selected' : ''}" data-cur="USD">USD</button>
+          <button type="button" class="chip ${ui.expenseCurrency === 'TWD' ? 'selected' : ''}" data-cur="TWD">TWD</button>
         </div>
         <button type="submit" style="width:100%;margin-top:14px;">送出</button>
       </form>
@@ -1398,7 +1431,7 @@ function renderBudgetView() {
     e.preventDefault();
     const created = await submitExpense();
     if (!created) return;
-    ui.expenseCurrency = 'TWD';
+    ui.expenseCurrency = 'USD';
     ui.expenseTag = '';
     await refreshAndRender();
     if (created.amount === 0) {
@@ -1493,12 +1526,13 @@ async function openExpenseDetailModal(expense, startInEdit) {
         `).join('')
       : '<div class="muted">沒有品項明細</div>';
 
+    const viewed = amountsInBoth(expense.currency, expense.amount);
     openModal(`
       <h3>${escapeHtml(expenseLabel(expense))}</h3>
       <div class="muted">${escapeHtml(expense.date || '')}${expense.time ? ' ' + escapeHtml(expense.time) : ''}</div>
       ${expense.location ? `<div class="muted">📍 ${escapeHtml(expense.location)}</div>` : ''}
-      <div class="big-number" style="margin-top:10px;">${expense.currency === 'USD' ? 'US$' : 'NT$'}${fmtMoney(expense.amount)}</div>
-      ${expense.items.length ? `<div style="margin-top:10px;">${itemRowsHtml}${itemsTotal !== expense.amount ? `<div class="muted" style="margin-top:4px;">品項小計：${fmtMoney(itemsTotal)}</div>` : ''}</div>` : ''}
+      <div style="margin-top:10px;">${moneyPairHtml(viewed.usd, viewed.twd, 'remain')}</div>
+      ${expense.items.length ? `<div style="margin-top:10px;">${itemRowsHtml}${itemsTotal !== expense.amount ? `<div class="muted" style="margin-top:4px;">${moneyPairHtml(amountsInBoth(expense.currency, itemsTotal).usd, amountsInBoth(expense.currency, itemsTotal).twd)}</div>` : ''}</div>` : ''}
       ${expense.note && expense.note !== expenseLabel(expense) ? `<div class="muted" style="margin-top:10px;">${escapeHtml(expense.note)}</div>` : ''}
       ${receiptSrc(expense) ? `<img src="${escapeHtml(receiptSrc(expense))}" id="receipt-thumb" class="receipt-full" alt="收據">` : ''}
       ${expense._imagePending ? '<div class="muted" style="margin-top:10px;">照片處理中，稍後重新整理</div>' : ''}
@@ -1528,8 +1562,8 @@ async function openExpenseDetailModal(expense, startInEdit) {
       <label>金額</label>
       <input name="total" type="number" inputmode="decimal" step="0.01" value="${expense.amount}">
       <div class="row">
+        <button type="button" class="chip edit-cur ${(expense.currency || 'USD') === 'USD' ? 'selected' : ''}" data-cur="USD">USD</button>
         <button type="button" class="chip edit-cur ${expense.currency === 'TWD' ? 'selected' : ''}" data-cur="TWD">TWD</button>
-        <button type="button" class="chip edit-cur ${expense.currency === 'USD' ? 'selected' : ''}" data-cur="USD">USD</button>
       </div>
       <label>日期</label>
       <input name="date" type="date" value="${escapeHtml(expense.date)}">
@@ -1554,7 +1588,7 @@ async function openExpenseDetailModal(expense, startInEdit) {
     </form>
   `);
 
-  let editCurrency = expense.currency;
+  let editCurrency = expense.currency || 'USD';
   let editTag = EXPENSE_TAGS.includes(expense.note) ? expense.note : (EXPENSE_TAGS.includes(expense.tag) ? expense.tag : (expense.note || ''));
   wireTagChips(document.getElementById('expense-edit-form'), () => editTag, (tag) => {
     editTag = tag;

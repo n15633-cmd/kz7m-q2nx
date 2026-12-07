@@ -131,6 +131,38 @@ label {
   color: var(--text-dim);
 }
 
+.remain-pair,
+.money-pair {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+.remain-pair {
+  margin-top: 2px;
+}
+.remain-pair .money-usd {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.remain-pair .money-twd {
+  font-size: 22px;
+  font-weight: 700;
+  text-align: right;
+}
+.money-pair {
+  justify-content: flex-end;
+  flex-shrink: 0;
+  gap: 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.money-pair .money-usd { font-weight: 650; }
+.money-pair .money-twd { color: var(--text-dim); }
+
 .pill {
   display: inline-block;
   padding: 6px 14px;
