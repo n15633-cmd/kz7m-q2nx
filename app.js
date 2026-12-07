@@ -1449,7 +1449,7 @@ function renderPackingSummaryTable() {
     if (note) noteLines.push(`<div class="muted small">${escapeHtml(sc)}：${escapeHtml(note)}</div>`);
   });
   return `
-    <div class="card">
+    <div class="card pack-card">
       <div class="pack-table-wrap">
         <table class="pack-table">
           <thead><tr>
