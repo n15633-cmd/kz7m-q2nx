@@ -365,6 +365,8 @@ label {
 .gift-line.is-given .gname { text-decoration: line-through; opacity: 0.55; }
 .tick { width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0; border-radius: 12px; border: 2px solid var(--accent); background: transparent; color: white; font-size: 22px; }
 .tick.on { background: var(--success); border-color: var(--success); color: #0b2e22; }
+.person-head-left { flex: 1; min-width: 0; }
+.person-tick { flex-shrink: 0; }
 .small-btn { min-height: 36px; padding: 0 12px; font-size: 14px; }
 .attendee-list { max-height: 240px; overflow-y: auto; background: var(--surface); border-radius: 12px; padding: 6px 10px; }
 .check { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 0; color: var(--text); font-size: 15px; }

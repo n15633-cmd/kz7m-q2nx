@@ -69,7 +69,7 @@ function rawCall(action, params) {
   });
 }
 
-const QUEUEABLE_ACTIONS = new Set(['allocation.give', 'allocation.undo', 'expense.create']);
+const QUEUEABLE_ACTIONS = new Set(['allocation.give', 'allocation.undo', 'allocation.setGiven', 'expense.create']);
 
 function callServer(action, params) {
   return rawCall(action, params).catch((err) => {
@@ -349,20 +349,43 @@ function setAllocGiven(id, given) {
   return given ? qty : -qty;
 }
 
-function sameTickIds(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  return a.every((id) => b.indexOf(id) !== -1);
-}
-
+// Matches any tick button whose ids are fully covered by `ids` — a single
+// gift-line's own ids when called from onTickTap, or a person's whole
+// allocation-id set when called from onPersonTickTap (which must also
+// update every individual gift-line tick for that person).
 function applyTickButtons(ids, given) {
+  const idSet = new Set(ids);
   document.querySelectorAll('[data-tick]').forEach((btn) => {
     const bIds = String(btn.dataset.tick || '').split(',').filter(Boolean);
-    if (!sameTickIds(bIds, ids)) return;
+    if (!bIds.length || !bIds.every((id) => idSet.has(id))) return;
     btn.dataset.given = given ? '1' : '0';
     btn.classList.toggle('on', given);
     btn.textContent = given ? '✓' : '';
     const line = btn.closest('.gift-line');
     if (line) line.classList.toggle('is-given', given);
+  });
+}
+
+// A person can appear in more than one meeting card; every allocation
+// carries its own recipient name, so this derives which person(s) a set of
+// allocation ids belongs to without needing the caller to already know.
+function personNamesForAllocationIds(ids) {
+  const names = new Set();
+  ids.forEach((id) => {
+    eachAllocation(id, (a) => { if (a.recipient) names.add(a.recipient); });
+  });
+  return Array.from(names);
+}
+
+function syncPersonTickButtons(name) {
+  const r = recipientByName(name);
+  const allocs = (r && r.allocations) || [];
+  const allGiven = allocs.length > 0 && allocs.every((a) => !!a.given);
+  document.querySelectorAll('[data-person-tick]').forEach((btn) => {
+    if (btn.dataset.personTick !== name) return;
+    btn.dataset.given = allGiven ? '1' : '0';
+    btn.classList.toggle('on', allGiven);
+    btn.textContent = allGiven ? '✓' : '';
   });
 }
 
@@ -435,6 +458,7 @@ function onTickTap(btn) {
   });
   persistDesiredTicks();
   applyTickButtons(ids, next);
+  personNamesForAllocationIds(ids).forEach((name) => syncPersonTickButtons(name));
   patchSummaryTableDom();
   patchDayCountLabels();
   if (typeof requestAnimationFrame === 'function') {
@@ -444,6 +468,28 @@ function onTickTap(btn) {
       });
     });
   }
+  scheduleTickFlush();
+}
+
+// Ticks every allocation belonging to one person at once: same optimistic
+// queue as onTickTap, but the flush below sends one allocation.setGiven
+// call per direction instead of N individual give/undo calls.
+function onPersonTickTap(btn) {
+  const name = btn.dataset.personTick;
+  if (!name) return;
+  const r = recipientByName(name);
+  const ids = ((r && r.allocations) || []).map((a) => a.id).filter(Boolean);
+  if (!ids.length) return;
+  const next = btn.dataset.given !== '1';
+  ids.forEach((id) => {
+    desiredGiven.set(id, next);
+    setAllocGiven(id, next);
+  });
+  persistDesiredTicks();
+  applyTickButtons(ids, next);
+  syncPersonTickButtons(name);
+  patchSummaryTableDom();
+  patchDayCountLabels();
   scheduleTickFlush();
 }
 
@@ -476,21 +522,33 @@ async function flushTicks() {
   tickFlushing = true;
   try {
     while (true) {
-      const batch = [];
+      const trueIds = [];
+      const falseIds = [];
       desiredGiven.forEach((given, id) => {
         const acked = ackedGiven.has(id) ? ackedGiven.get(id) : null;
-        if (acked !== given) batch.push({ id, given });
+        if (acked === given) return;
+        (given ? trueIds : falseIds).push(id);
       });
-      if (!batch.length) break;
-      for (let i = 0; i < batch.length; i++) {
-        const item = batch[i];
-        if (desiredGiven.get(item.id) !== item.given) continue;
-        const action = item.given ? 'allocation.give' : 'allocation.undo';
-        await rawCallRetry(action, { id: item.id }, 3);
-        ackedGiven.set(item.id, item.given);
-        if (desiredGiven.get(item.id) === item.given) desiredGiven.delete(item.id);
+      if (!trueIds.length && !falseIds.length) break;
+      // One allocation.setGiven call per direction covers every pending id —
+      // a whole person's gifts in one request, plus any other pending
+      // same-direction ids riding along — instead of N give/undo calls.
+      if (trueIds.length) {
+        await rawCallRetry('allocation.setGiven', { ids: trueIds, given: true }, 3);
+        trueIds.forEach((id) => {
+          ackedGiven.set(id, true);
+          if (desiredGiven.get(id) === true) desiredGiven.delete(id);
+        });
+        persistDesiredTicks();
       }
-      persistDesiredTicks();
+      if (falseIds.length) {
+        await rawCallRetry('allocation.setGiven', { ids: falseIds, given: false }, 3);
+        falseIds.forEach((id) => {
+          ackedGiven.set(id, false);
+          if (desiredGiven.get(id) === false) desiredGiven.delete(id);
+        });
+        persistDesiredTicks();
+      }
     }
   } catch (err) {
     const revertIds = [];
@@ -518,6 +576,7 @@ async function flushTicks() {
           applyTickButtons(ids, given);
         }
       });
+      personNamesForAllocationIds(revertIds).forEach((name) => syncPersonTickButtons(name));
       patchSummaryTableDom();
       patchDayCountLabels();
       showToast('儲存失敗，已還原勾選');
@@ -696,10 +755,18 @@ function renderAttendeeCard(name, r) {
         ${line.note ? `<span class="muted small"> ・${escapeHtml(line.note)}</span>` : ''}
       </div>
     </div>`).join('') || '<div class="muted small">沒有分配禮品</div>';
+  const hasAllocations = !!(r && r.allocations && r.allocations.length);
+  const allGiven = hasAllocations && r.allocations.every((a) => !!a.given);
+  const personTick = hasAllocations
+    ? `<button class="tick person-tick ${allGiven ? 'on' : ''}" data-person-tick="${escapeHtml(name)}" data-given="${allGiven ? '1' : '0'}" aria-label="標記全部已送">${allGiven ? '✓' : ''}</button>`
+    : '';
   return `
     <div class="person">
       <div class="row between">
-        <div class="pname">${escapeHtml(name)}${r ? '' : ' <span class="muted small">（不在禮品名冊）</span>'}</div>
+        <div class="row person-head-left">
+          ${personTick}
+          <div class="pname">${escapeHtml(name)}${r ? '' : ' <span class="muted small">（不在禮品名冊）</span>'}</div>
+        </div>
         ${r ? `<button class="ghost small-btn" data-edit-recipient="${escapeHtml(name)}">編輯</button>` : ''}
       </div>
       ${r && r.note ? `<div class="muted small">${escapeHtml(r.note)}</div>` : ''}
@@ -798,6 +865,13 @@ function wireGiftsViewDelegation() {
       e.preventDefault();
       e.stopPropagation();
       onTickTap(tick);
+      return;
+    }
+    const personTick = e.target.closest('[data-person-tick]');
+    if (personTick && view.contains(personTick)) {
+      e.preventDefault();
+      e.stopPropagation();
+      onPersonTickTap(personTick);
       return;
     }
     const editR = e.target.closest('[data-edit-recipient]');
