@@ -241,6 +241,7 @@ async function loadAll() {
   }
   syncAckedFromServer();
   applyDesiredTicksToState();
+  applyDesiredQtyToState();
   if (persist) writeStateCache(state);
   updatePendingBadge();
 }
@@ -450,6 +451,7 @@ function patchDayCountLabels() {
 function onTickTap(btn) {
   const ids = String(btn.dataset.tick || '').split(',').filter(Boolean);
   if (!ids.length) return;
+  if (ids.some((id) => String(id).indexOf('tmp-') === 0)) { showToast('正在同步新增的禮品，請稍後再勾選'); return; }
   const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
   const next = btn.dataset.given !== '1';
   ids.forEach((id) => {
@@ -480,6 +482,7 @@ function onPersonTickTap(btn) {
   const r = recipientByName(name);
   const ids = ((r && r.allocations) || []).map((a) => a.id).filter(Boolean);
   if (!ids.length) return;
+  if (ids.some((id) => String(id).indexOf('tmp-') === 0)) { showToast('正在同步新增的禮品，請稍後再勾選'); return; }
   const next = btn.dataset.given !== '1';
   ids.forEach((id) => {
     desiredGiven.set(id, next);
@@ -670,6 +673,7 @@ function giftLinesForRecipient(r) {
     const notes = [hat.note, cake.note].filter(Boolean);
     lines.push({
       ids: [hat.id, cake.id],
+      giftIds: [hat.gift_id, cake.gift_id],
       given: given,
       label: packLabel(hat.quantity, cake.quantity),
       note: notes.join('、'),
@@ -679,6 +683,7 @@ function giftLinesForRecipient(r) {
     if (hat && cake && (a === hat || a === cake)) return;
     lines.push({
       ids: [a.id],
+      giftIds: [a.gift_id],
       given: !!a.given,
       label: a.gift_name + ' ×' + a.quantity,
       note: a.note || '',
@@ -745,15 +750,237 @@ function renderSummaryTable() {
     </div>`;
 }
 
+
+// ---------- Per-person gift editing (add from the existing gifts, ＋／－ qty) ----------
+// Quantities are sent as ABSOLUTE values (allocation.set), so a retried or
+// repeated request can never double-count. Stock is never touched: it equals
+// the packed totals, and anything not allocated is the spare.
+const QTY_QUEUE_KEY = 'qty-desired:v1';
+const desiredQty = new Map(); // "giftId\u0001name" -> { giftId, name, qty }
+let qtyFlushTimer = null;
+let qtyFlushing = false;
+let tmpIdSeq = 0;
+
+function qtyKey(giftId, name) { return giftId + '\u0001' + name; }
+
+function persistDesiredQty() {
+  const arr = [];
+  desiredQty.forEach((v) => arr.push(v));
+  safeStorage.set(QTY_QUEUE_KEY, JSON.stringify(arr));
+  window.__qtyPending = desiredQty.size;
+  window.__qtyFlushIdle = !qtyFlushing && desiredQty.size === 0;
+}
+
+function loadDesiredQty() {
+  desiredQty.clear();
+  try {
+    const arr = JSON.parse(safeStorage.get(QTY_QUEUE_KEY) || '[]');
+    (arr || []).forEach((v) => {
+      if (v && v.giftId && v.name && Number.isFinite(v.qty)) desiredQty.set(qtyKey(v.giftId, v.name), v);
+    });
+  } catch (e) { /* ignore broken queue */ }
+  window.__qtyPending = desiredQty.size;
+  window.__qtyFlushIdle = desiredQty.size === 0;
+}
+
+function allocFor(name, giftId) {
+  const r = recipientByName(name);
+  return ((r && r.allocations) || []).find((a) => a.gift_id === giftId) || null;
+}
+
+function recomputeGiftSummary(giftId) {
+  const g = (state.gifts || []).find((x) => x.id === giftId);
+  const s = ((state.summary && state.summary.gifts) || []).find((x) => x.id === giftId);
+  if (!g || !s) return;
+  let given = 0; let pending = 0;
+  (g.allocations || []).forEach((a) => {
+    const q = Number(a.quantity) || 0;
+    if (a.given) given += q; else pending += q;
+  });
+  s.given_count = given;
+  s.pending_count = pending;
+  s.remaining = Math.max(0, (Number(g.quantity) || 0) - given - pending);
+}
+
+// Applies one person/gift quantity to the local state (recipients, gifts and
+// summary) and returns the previous quantity.
+function applyLocalQty(name, giftId, qty) {
+  const r = recipientByName(name);
+  const g = (state.gifts || []).find((x) => x.id === giftId);
+  if (!r || !g) return 0;
+  r.allocations = r.allocations || [];
+  g.allocations = g.allocations || [];
+  const cur = r.allocations.find((a) => a.gift_id === giftId);
+  const prev = cur ? (Number(cur.quantity) || 0) : 0;
+  if (qty <= 0) {
+    if (cur) {
+      r.allocations = r.allocations.filter((a) => a.id !== cur.id);
+      g.allocations = g.allocations.filter((a) => a.id !== cur.id);
+    }
+  } else if (cur) {
+    eachAllocation(cur.id, (a) => { a.quantity = qty; });
+  } else {
+    const id = 'tmp-' + (++tmpIdSeq);
+    r.allocations.push({ id, gift_id: giftId, gift_name: g.name, recipient: name, quantity: qty, given: false, given_at: null, is_adhoc: false, note: '' });
+    g.allocations.push({ id, gift_id: giftId, recipient: name, quantity: qty, given: false, given_at: null, is_adhoc: false, note: '' });
+  }
+  recomputeGiftSummary(giftId);
+  return prev;
+}
+
+function applyDesiredQtyToState() {
+  desiredQty.forEach((v) => { applyLocalQty(v.name, v.giftId, v.qty); });
+}
+
+function rerenderPerson(name) {
+  document.querySelectorAll('.person[data-person]').forEach((el) => {
+    if (el.dataset.person !== name) return;
+    el.outerHTML = renderAttendeeCard(name, recipientByName(name));
+  });
+  patchSummaryTableDom();
+  patchDayCountLabels();
+}
+
+function changeQty(name, giftId, qty) {
+  const prev = applyLocalQty(name, giftId, qty);
+  const s = giftSummaryById(giftId);
+  const g = (state.gifts || []).find((x) => x.id === giftId);
+  desiredQty.set(qtyKey(giftId, name), { giftId, name, qty });
+  persistDesiredQty();
+  rerenderPerson(name);
+  if (qty > prev && g) {
+    const allocated = (g.allocations || []).reduce((t, a) => t + (Number(a.quantity) || 0), 0);
+    if (allocated > (Number(g.quantity) || 0)) {
+      showToast('⚠️ ' + g.name + ' 已超過庫存 ' + g.quantity + '（備用 ' + (s.remaining || 0) + '），仍已加入');
+    }
+  }
+  scheduleQtyFlush();
+}
+
+function onQtyStep(btn) {
+  const line = btn.closest('.gift-line');
+  const card = btn.closest('.person');
+  if (!line || !card) return;
+  const name = card.dataset.person;
+  const giftIds = String(line.dataset.gifts || '').split(',').filter(Boolean);
+  const delta = Number(btn.dataset.qtyStep) || 0;
+  if (!name || !giftIds.length || !delta) return;
+  if (line.classList.contains('is-given')) {
+    showToast('已送出的禮品請先取消勾選，再調整數量');
+    return;
+  }
+  const targets = giftIds.map((id) => {
+    const a = allocFor(name, id);
+    return { id, cur: a ? (Number(a.quantity) || 0) : 0 };
+  });
+  const next = targets.map((t) => Math.max(0, t.cur + delta));
+  if (next.some((q) => q === 0)) {
+    const label = (line.querySelector('.gname') || {}).textContent || '這項禮品';
+    if (!window.confirm('移除 ' + name + ' 的「' + label.replace(/\s*×\d+\s*$/, '') + '」？')) return;
+  }
+  targets.forEach((t, i) => changeQty(name, t.id, next[i]));
+}
+
+function scheduleQtyFlush(delay) {
+  clearTimeout(qtyFlushTimer);
+  qtyFlushTimer = setTimeout(() => { flushQty().catch((err) => console.error(err)); }, delay == null ? 350 : delay);
+}
+
+function isNetworkError(err) {
+  const m = String((err && err.message) || err || '');
+  return m.indexOf('網路錯誤') === 0 || m.indexOf('Failed to fetch') !== -1 || m.indexOf('Load failed') !== -1 || m.indexOf('NetworkError') !== -1 || m.indexOf('JSON') !== -1 || m.indexOf('Unexpected end') !== -1;
+}
+
+async function flushQty() {
+  if (qtyFlushing) return;
+  qtyFlushing = true;
+  persistDesiredQty();
+  let retryLater = false;
+  try {
+    while (desiredQty.size) {
+      const key = desiredQty.keys().next().value;
+      const item = desiredQty.get(key);
+      let res;
+      try {
+        res = await rawCallRetry('allocation.set', { gift_id: item.giftId, recipient: item.name, quantity: item.qty }, 3);
+      } catch (err) {
+        if (isNetworkError(err)) { retryLater = true; showToast('網路不穩，數量變更稍後自動重送'); break; }
+        desiredQty.delete(key);
+        persistDesiredQty();
+        showToast((err && err.message) || '儲存失敗');
+        await refreshAndRender();
+        continue;
+      }
+      const latest = desiredQty.get(key);
+      if (res && res.id && !res.deleted) {
+        // swap the temporary id for the real one
+        const a = allocFor(item.name, item.giftId);
+        if (a && String(a.id).indexOf('tmp-') === 0) {
+          const tmp = a.id;
+          eachAllocation(tmp, (x) => { x.id = res.id; });
+          document.querySelectorAll('[data-tick]').forEach((b) => {
+            if (b.dataset.tick.indexOf(tmp) !== -1) b.dataset.tick = b.dataset.tick.split(',').map((i) => (i === tmp ? res.id : i)).join(',');
+          });
+        }
+      }
+      if (latest === item) desiredQty.delete(key);
+      persistDesiredQty();
+    }
+  } finally {
+    qtyFlushing = false;
+    persistDesiredQty();
+    if (retryLater || desiredQty.size) scheduleQtyFlush(retryLater ? 5000 : 200);
+  }
+}
+
+function openGiftPicker(name) {
+  const r = recipientByName(name);
+  if (!r) return;
+  const rows = (state.gifts || []).map((g) => {
+    const s = giftSummaryById(g.id);
+    const spare = s.remaining != null ? s.remaining : 0;
+    const have = allocFor(name, g.id);
+    return `<button class="pick-row${spare <= 0 ? ' over' : ''}" data-pick-gift="${g.id}">
+      <span class="pick-name">${escapeHtml(g.name)}（備用 ${spare}）</span>
+      <span class="muted small">${have ? '已有 ×' + have.quantity + ' → ＋1' : (spare <= 0 ? '會超過庫存' : '')}</span>
+    </button>`;
+  }).join('') || '<div class="muted">目前沒有禮品</div>';
+  openModal(`
+    <h3>為 ${escapeHtml(name)} 新增禮品</h3>
+    <div class="muted small" style="margin-bottom:8px;">點一項禮品就加 1 個（已有的會 ＋1），數量之後可用 ＋／－ 調整。</div>
+    <div class="pick-list">${rows}</div>
+    <div class="row" style="margin-top:12px;"><button type="button" class="secondary grow" id="pick-cancel">取消</button></div>
+  `);
+  $('#pick-cancel').addEventListener('click', closeModal);
+  document.querySelectorAll('[data-pick-gift]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const giftId = b.dataset.pickGift;
+      const a = allocFor(name, giftId);
+      if (a && a.given) {
+        showToast('這項禮品已送出，請先取消勾選再調整數量');
+        closeModal();
+        return;
+      }
+      const cur = a ? (Number(a.quantity) || 0) : 0;
+      closeModal();
+      changeQty(name, giftId, cur + 1);
+    });
+  });
+}
+
 function renderAttendeeCard(name, r) {
   const lines = r ? giftLinesForRecipient(r) : [];
   const gifts = lines.map((line) => `
-    <div class="gift-line ${line.given ? 'is-given' : ''}">
+    <div class="gift-line ${line.given ? 'is-given' : ''}" data-gifts="${line.giftIds.join(',')}">
       <button class="tick ${line.given ? 'on' : ''}" data-tick="${line.ids.join(',')}" data-given="${line.given ? '1' : '0'}">${line.given ? '✓' : ''}</button>
       <div class="grow">
         <span class="gname">${escapeHtml(line.label)}</span>
         ${line.note ? `<span class="muted small"> ・${escapeHtml(line.note)}</span>` : ''}
       </div>
+      ${r ? `<div class="qty-ctl${line.given ? ' locked' : ''}">
+        <button class="qty-btn" data-qty-step="-1" aria-label="減少數量">－</button>
+        <button class="qty-btn" data-qty-step="1" aria-label="增加數量">＋</button>
+      </div>` : ''}
     </div>`).join('') || '<div class="muted small">沒有分配禮品</div>';
   const hasAllocations = !!(r && r.allocations && r.allocations.length);
   const allGiven = hasAllocations && r.allocations.every((a) => !!a.given);
@@ -761,7 +988,7 @@ function renderAttendeeCard(name, r) {
     ? `<button class="tick person-tick ${allGiven ? 'on' : ''}" data-person-tick="${escapeHtml(name)}" data-given="${allGiven ? '1' : '0'}" aria-label="標記全部已送">${allGiven ? '✓' : ''}</button>`
     : '';
   return `
-    <div class="person">
+    <div class="person" data-person="${escapeHtml(name)}">
       <div class="row between">
         <div class="row person-head-left">
           ${personTick}
@@ -771,6 +998,7 @@ function renderAttendeeCard(name, r) {
       </div>
       ${r && r.note ? `<div class="muted small">${escapeHtml(r.note)}</div>` : ''}
       ${gifts}
+      ${r ? `<button class="add-gift-btn" data-add-gift="${escapeHtml(name)}">＋ 新增禮品</button>` : ''}
     </div>`;
 }
 
@@ -860,6 +1088,20 @@ function wireGiftsViewDelegation() {
   if (!view || view.dataset.wired === '1') return;
   view.dataset.wired = '1';
   view.addEventListener('click', (e) => {
+    const qtyBtn = e.target.closest('[data-qty-step]');
+    if (qtyBtn && view.contains(qtyBtn)) {
+      e.preventDefault();
+      e.stopPropagation();
+      onQtyStep(qtyBtn);
+      return;
+    }
+    const addGiftBtn = e.target.closest('[data-add-gift]');
+    if (addGiftBtn && view.contains(addGiftBtn)) {
+      e.preventDefault();
+      e.stopPropagation();
+      openGiftPicker(addGiftBtn.dataset.addGift);
+      return;
+    }
     const tick = e.target.closest('[data-tick]');
     if (tick && view.contains(tick)) {
       e.preventDefault();
@@ -1763,7 +2005,8 @@ $('#tab-budget').addEventListener('click', () => { ui.tab = 'budget'; render(); 
       }
     });
   }
+  loadDesiredQty();
   refreshAndRender()
-    .then(() => scheduleTickFlush(0))
+    .then(() => { scheduleTickFlush(0); if (desiredQty.size) scheduleQtyFlush(0); })
     .catch((err) => console.error(err));
 })();
