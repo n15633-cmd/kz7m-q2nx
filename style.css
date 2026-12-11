@@ -459,3 +459,11 @@ label {
 .pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 60vh; overflow-y: auto; }
 .pick-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 48px; padding: 8px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--text-dim); color: var(--text); font-size: 16px; text-align: left; }
 .pick-row.over .pick-name { color: var(--danger); }
+
+/* ---------- Itinerary edits ---------- */
+.person-actions { gap: 6px; flex-shrink: 0; }
+.add-person-btn, .add-event-btn { width: 100%; min-height: 40px; margin-top: 8px; border-radius: 10px; background: transparent; border: 1.5px dashed var(--accent); color: var(--accent); font-size: 15px; font-weight: 600; }
+.add-event-btn.top { margin: 12px 0; min-height: 44px; }
+.pick-row.att-row.on { border-color: var(--success); }
+.att-mark { color: var(--success); font-weight: 700; min-width: 20px; text-align: right; }
+.unit-head { margin-top: 6px; }

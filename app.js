@@ -242,6 +242,7 @@ async function loadAll() {
   syncAckedFromServer();
   applyDesiredTicksToState();
   applyDesiredQtyToState();
+  applyPendingOpsToState();
   if (persist) writeStateCache(state);
   updatePendingBadge();
 }
@@ -835,7 +836,7 @@ function applyDesiredQtyToState() {
 function rerenderPerson(name) {
   document.querySelectorAll('.person[data-person]').forEach((el) => {
     if (el.dataset.person !== name) return;
-    el.outerHTML = renderAttendeeCard(name, recipientByName(name));
+    el.outerHTML = renderAttendeeCard(name, recipientByName(name), el.dataset.meeting || '');
   });
   patchSummaryTableDom();
   patchDayCountLabels();
@@ -900,6 +901,7 @@ async function flushQty() {
     while (desiredQty.size) {
       const key = desiredQty.keys().next().value;
       const item = desiredQty.get(key);
+      await waitOpsIdle();
       let res;
       try {
         res = await rawCallRetry('allocation.set', { gift_id: item.giftId, recipient: item.name, quantity: item.qty }, 3);
@@ -932,6 +934,237 @@ async function flushQty() {
     if (retryLater || desiredQty.size) scheduleQtyFlush(retryLater ? 5000 : 200);
   }
 }
+
+// ---------- Itinerary & people edits (instant, then written in order) ----------
+// Every op below is idempotent on the server (client-supplied meeting id,
+// add-if-missing, set semantics), so a retried request can never duplicate.
+const OPS_KEY = 'ops:v1';
+let pendingOps = [];
+let opsFlushing = false;
+let opsTimer = null;
+
+function persistOps() {
+  safeStorage.set(OPS_KEY, JSON.stringify(pendingOps));
+  window.__opsPending = pendingOps.length;
+  window.__opsIdle = !opsFlushing && pendingOps.length === 0;
+}
+function loadOps() {
+  try { pendingOps = JSON.parse(safeStorage.get(OPS_KEY) || '[]') || []; } catch (e) { pendingOps = []; }
+  persistOps();
+}
+
+function sortMeetingsLocal() {
+  (state.meetings || []).sort((a, b) => {
+    if ((a.date || '') !== (b.date || '')) return (a.date || '') < (b.date || '') ? -1 : 1;
+    if ((a.time || '') !== (b.time || '')) return (a.time || '') < (b.time || '') ? -1 : 1;
+    return (Number(a.sort) || 0) - (Number(b.sort) || 0);
+  });
+}
+function meetingById(id) { return (state.meetings || []).find((x) => x.id === id) || null; }
+
+// Applies one op to the local state; safe to replay (used again after a reload).
+function applyOpLocal(action, p) {
+  if (action === 'recipient.add') {
+    if (!recipientByName(p.name)) {
+      state.recipients.push({ id: 'tmp-r-' + p.name, name: p.name, unit: p.unit || '', note: p.note || '', allocations: [] });
+    }
+  } else if (action === 'recipient.update') {
+    const r = recipientByName(p.name);
+    if (r) { if (p.unit !== undefined) r.unit = p.unit; if (p.note !== undefined) r.note = p.note; }
+  } else if (action === 'meeting.add') {
+    if (!meetingById(p.id)) {
+      state.meetings.push({ id: p.id, date: p.date || '', time: p.time || '', title: p.title || '', place: p.place || '', note: '', sort: 0, attendees: (p.attendees || []).slice(), user_created: true });
+    }
+  } else if (action === 'meeting.update') {
+    const m = meetingById(p.id);
+    if (m) {
+      ['date', 'time', 'title', 'place'].forEach((k) => { if (p[k] !== undefined) m[k] = p[k]; });
+      if (p.attendees) m.attendees = p.attendees.slice();
+    }
+  } else if (action === 'meeting.remove') {
+    state.meetings = (state.meetings || []).filter((x) => x.id !== p.id);
+  } else if (action === 'meeting.move') {
+    const from = p.from_id ? meetingById(p.from_id) : null;
+    const to = meetingById(p.to_id);
+    if (from && to && from.id !== to.id) from.attendees = (from.attendees || []).filter((n) => n !== p.name);
+    if (to && (to.attendees || (to.attendees = [])).indexOf(p.name) === -1) to.attendees.push(p.name);
+  } else if (action === 'meeting.attendees.add') {
+    const m = meetingById(p.id);
+    if (m && (m.attendees || (m.attendees = [])).indexOf(p.name) === -1) m.attendees.push(p.name);
+  } else if (action === 'meeting.attendees.remove') {
+    const m = meetingById(p.id);
+    if (m) m.attendees = (m.attendees || []).filter((n) => n !== p.name);
+  }
+  sortMeetingsLocal();
+}
+function applyPendingOpsToState() {
+  pendingOps.forEach((op) => applyOpLocal(op.action, op.params));
+}
+
+function rerenderGifts() {
+  const y = window.scrollY;
+  renderGiftsView();
+  window.scrollTo(0, y);
+}
+
+function enqueueOp(action, params) {
+  applyOpLocal(action, params);
+  pendingOps.push({ action, params });
+  persistOps();
+  rerenderGifts();
+  scheduleOpsFlush(0);
+}
+
+function scheduleOpsFlush(delay) {
+  clearTimeout(opsTimer);
+  opsTimer = setTimeout(() => { flushOps().catch((err) => console.error(err)); }, delay == null ? 0 : delay);
+}
+
+async function waitOpsIdle() {
+  for (let i = 0; i < 300 && (pendingOps.length || opsFlushing); i++) await sleep(200);
+}
+
+async function flushOps() {
+  if (opsFlushing) return;
+  opsFlushing = true;
+  persistOps();
+  let retry = false;
+  try {
+    while (pendingOps.length) {
+      const op = pendingOps[0];
+      try {
+        await rawCallRetry(op.action, op.params, 3);
+      } catch (err) {
+        if (isNetworkError(err)) { retry = true; showToast('網路不穩，變更稍後自動重送'); break; }
+        pendingOps.shift();
+        persistOps();
+        showToast((err && err.message) || '儲存失敗');
+        await refreshAndRender();
+        continue;
+      }
+      pendingOps.shift();
+      persistOps();
+    }
+  } finally {
+    opsFlushing = false;
+    persistOps();
+    if (retry || pendingOps.length) scheduleOpsFlush(retry ? 5000 : 200);
+  }
+}
+
+function meetingRowLabel(x) {
+  return (x.time ? x.time + ' ・ ' : '') + x.title;
+}
+
+function openMovePicker(name, fromId) {
+  const meetings = (state.meetings || []).filter((x) => x.id !== fromId);
+  const days = new Map();
+  meetings.forEach((x) => {
+    const k = x.date || '';
+    if (!days.has(k)) days.set(k, []);
+    days.get(k).push(x);
+  });
+  const keys = Array.from(days.keys()).sort();
+  const body = keys.map((k) => `
+    <div class="unit-head">${k ? dateOptionLabel(k) : '未排日期'}</div>
+    ${days.get(k).map((x) => `<button class="pick-row" data-move-to="${escapeHtml(x.id)}"><span class="pick-name">${escapeHtml(meetingRowLabel(x))}</span><span class="muted small">${(x.attendees || []).indexOf(name) !== -1 ? '已在此行程' : ''}</span></button>`).join('')}`).join('') || '<div class="muted">沒有其他行程，請先新增行程</div>';
+  openModal(`
+    <h3>${fromId ? '移動' : '加入行程'}：${escapeHtml(name)}</h3>
+    <div class="muted small" style="margin-bottom:8px;">${fromId ? '選一個行程，會從目前行程移到那裡。' : '選一個行程加入。'}</div>
+    <div class="pick-list">${body}</div>
+    <div class="row" style="margin-top:12px;">
+      ${fromId ? '<button type="button" class="danger" id="move-remove">從此行程移除</button>' : ''}
+      <button type="button" class="secondary grow" id="move-cancel">取消</button>
+    </div>
+  `);
+  $('#move-cancel').addEventListener('click', closeModal);
+  const rm = $('#move-remove');
+  if (rm) rm.addEventListener('click', () => {
+    if (!confirm('從此行程移除 ' + name + '？（不會刪除這個人）')) return;
+    closeModal();
+    enqueueOp('meeting.attendees.remove', { id: fromId, name });
+  });
+  document.querySelectorAll('[data-move-to]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const toId = b.dataset.moveTo;
+      const target = meetingById(toId);
+      closeModal();
+      if (target && target.date) { ui.openDays[target.date] = true; saveOpenDays(); }
+      enqueueOp('meeting.move', { name, from_id: fromId || '', to_id: toId });
+    });
+  });
+}
+
+function openAttendeePicker(meetingId) {
+  const m = meetingById(meetingId);
+  if (!m) return;
+  const groups = recipientsGroupedByUnit().map((g) => `
+    <div class="unit-head">${escapeHtml(g.unit || '未分類')}</div>
+    ${g.names.map((n) => `<button class="pick-row att-row${(m.attendees || []).indexOf(n) !== -1 ? ' on' : ''}" data-att="${escapeHtml(n)}"><span class="pick-name">${escapeHtml(n)}</span><span class="att-mark">${(m.attendees || []).indexOf(n) !== -1 ? '✓' : ''}</span></button>`).join('')}`).join('');
+  openModal(`
+    <h3>加人到：${escapeHtml(meetingRowLabel(m))}</h3>
+    <div class="muted small" style="margin-bottom:8px;">點一下加入，再點一下移出。</div>
+    <div class="row" style="margin-bottom:8px;"><button type="button" class="secondary grow" id="att-new-person">＋ 新增人員</button></div>
+    <div class="pick-list">${groups}</div>
+    <div class="row" style="margin-top:12px;"><button type="button" class="grow" id="att-done">完成</button></div>
+  `);
+  $('#att-done').addEventListener('click', closeModal);
+  $('#att-new-person').addEventListener('click', () => { closeModal(); openAddPersonModal(meetingId); });
+  document.querySelectorAll('[data-att]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const name = b.dataset.att;
+      const on = !b.classList.contains('on');
+      b.classList.toggle('on', on);
+      b.querySelector('.att-mark').textContent = on ? '✓' : '';
+      applyOpLocal(on ? 'meeting.attendees.add' : 'meeting.attendees.remove', { id: meetingId, name });
+      pendingOps.push({ action: on ? 'meeting.attendees.add' : 'meeting.attendees.remove', params: { id: meetingId, name } });
+      persistOps();
+      rerenderGifts();
+      scheduleOpsFlush(0);
+    });
+  });
+}
+
+function openAddPersonModal(meetingId) {
+  openModal(`
+    <h3>新增人員</h3>
+    <form id="person-form">
+      <label>姓名</label>
+      <input name="name" required maxlength="60" placeholder="例如：35 太平洋陸軍 王大明">
+      <label>單位</label>
+      <select name="unit_select">
+        ${KNOWN_UNITS.map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join('')}
+        <option value="" selected>未分類</option>
+        <option value="__custom">其他（自行輸入）</option>
+      </select>
+      <input name="unit_custom" placeholder="自行輸入單位" style="margin-top:8px;">
+      <label>備註（選填）</label>
+      <textarea name="note" maxlength="500"></textarea>
+      <div class="row" style="margin-top:16px;">
+        <button type="submit" class="grow">新增</button>
+        <button type="button" class="secondary" id="person-cancel">取消</button>
+      </div>
+    </form>
+  `);
+  $('#person-cancel').addEventListener('click', closeModal);
+  $('#person-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const name = String(fd.get('name') || '').trim();
+    const sel = fd.get('unit_select');
+    const unit = sel === '__custom' ? String(fd.get('unit_custom') || '').trim() : String(sel || '');
+    if (!name) { showToast('請輸入姓名'); return; }
+    if (recipientByName(name)) { showToast('已經有同名的人了'); return; }
+    closeModal();
+    enqueueOp('recipient.add', { name, unit, note: String(fd.get('note') || '').trim() });
+    if (meetingId) enqueueOp('meeting.attendees.add', { id: meetingId, name });
+  });
+}
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const msg = ev && ev.reason && ev.reason.message;
+  if (msg) showToast(msg);
+});
 
 function openGiftPicker(name) {
   const r = recipientByName(name);
@@ -968,7 +1201,7 @@ function openGiftPicker(name) {
   });
 }
 
-function renderAttendeeCard(name, r) {
+function renderAttendeeCard(name, r, meetingId) {
   const lines = r ? giftLinesForRecipient(r) : [];
   const gifts = lines.map((line) => `
     <div class="gift-line ${line.given ? 'is-given' : ''}" data-gifts="${line.giftIds.join(',')}">
@@ -988,13 +1221,13 @@ function renderAttendeeCard(name, r) {
     ? `<button class="tick person-tick ${allGiven ? 'on' : ''}" data-person-tick="${escapeHtml(name)}" data-given="${allGiven ? '1' : '0'}" aria-label="標記全部已送">${allGiven ? '✓' : ''}</button>`
     : '';
   return `
-    <div class="person" data-person="${escapeHtml(name)}">
+    <div class="person" data-person="${escapeHtml(name)}" data-meeting="${escapeHtml(meetingId || '')}">
       <div class="row between">
         <div class="row person-head-left">
           ${personTick}
           <div class="pname">${escapeHtml(name)}${r ? '' : ' <span class="muted small">（不在禮品名冊）</span>'}</div>
         </div>
-        ${r ? `<button class="ghost small-btn" data-edit-recipient="${escapeHtml(name)}">編輯</button>` : ''}
+        ${r ? `<div class="row person-actions"><button class="ghost small-btn" data-move-person="${escapeHtml(name)}">${meetingId ? '移動' : '加入行程'}</button><button class="ghost small-btn" data-edit-recipient="${escapeHtml(name)}">編輯</button></div>` : ''}
       </div>
       ${r && r.note ? `<div class="muted small">${escapeHtml(r.note)}</div>` : ''}
       ${gifts}
@@ -1002,7 +1235,7 @@ function renderAttendeeCard(name, r) {
     </div>`;
 }
 
-function renderUnitGroups(names) {
+function renderUnitGroups(names, meetingId) {
   const groups = new Map();
   names.forEach((n) => {
     const r = recipientByName(n);
@@ -1012,7 +1245,7 @@ function renderUnitGroups(names) {
   });
   const keys = Array.from(groups.keys()).sort((a, b) => unitSortKey(a) - unitSortKey(b) || (a < b ? -1 : 1));
   return keys.map((u) => {
-    const cards = groups.get(u).map((n) => renderAttendeeCard(n, recipientByName(n))).join('');
+    const cards = groups.get(u).map((n) => renderAttendeeCard(n, recipientByName(n), meetingId)).join('');
     if (isNamedUnit(u)) {
       return `<div class="unit-head">${escapeHtml(u)}</div>${cards}`;
     }
@@ -1023,7 +1256,7 @@ function renderUnitGroups(names) {
 function renderMeeting(m) {
   const names = m.attendees || [];
   return `
-    <div class="meeting">
+    <div class="meeting" data-meeting-id="${escapeHtml(m.id)}">
       <div class="row between">
         <div class="grow">
           <div class="mtitle">${m.time ? `<span class="mtime">${escapeHtml(m.time)}</span> ` : ''}${escapeHtml(m.title)}</div>
@@ -1032,7 +1265,8 @@ function renderMeeting(m) {
         </div>
         <button class="ghost small-btn" data-edit-meeting="${m.id}">✎</button>
       </div>
-      ${names.length ? renderUnitGroups(names) : ''}
+      ${names.length ? renderUnitGroups(names, m.id) : ''}
+      <button class="add-person-btn" data-add-attendee="${escapeHtml(m.id)}">＋ 加人／新增人員</button>
     </div>`;
 }
 
@@ -1065,7 +1299,8 @@ function renderScheduleByDay() {
     dayMeetings.forEach((m) => (m.attendees || []).forEach((n) => people.add(n)));
     const c = pieceCounts(Array.from(people));
     if (firstPendingKey === null && c.pending > 0) firstPendingKey = date;
-    const inner = dayMeetings.map((m) => renderMeeting(m)).join('');
+    const inner = dayMeetings.map((m) => renderMeeting(m)).join('')
+      + `<button class="add-event-btn" data-new-meeting="${escapeHtml(date)}">＋ 新增行程（這一天）</button>`;
     return { date, i, c, count: dayMeetings.length, inner };
   }).map((s) => sectionHtml(
     s.date, dayLabel(s.date, s.i + 1),
@@ -1088,6 +1323,28 @@ function wireGiftsViewDelegation() {
   if (!view || view.dataset.wired === '1') return;
   view.dataset.wired = '1';
   view.addEventListener('click', (e) => {
+    const moveBtn = e.target.closest('[data-move-person]');
+    if (moveBtn && view.contains(moveBtn)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = moveBtn.closest('.person');
+      openMovePicker(moveBtn.dataset.movePerson, card ? card.dataset.meeting : '');
+      return;
+    }
+    const addAtt = e.target.closest('[data-add-attendee]');
+    if (addAtt && view.contains(addAtt)) {
+      e.preventDefault();
+      e.stopPropagation();
+      openAttendeePicker(addAtt.dataset.addAttendee);
+      return;
+    }
+    const newEvt = e.target.closest('[data-new-meeting]');
+    if (newEvt && view.contains(newEvt)) {
+      e.preventDefault();
+      e.stopPropagation();
+      openMeetingModal(null, newEvt.dataset.newMeeting || '');
+      return;
+    }
     const qtyBtn = e.target.closest('[data-qty-step]');
     if (qtyBtn && view.contains(qtyBtn)) {
       e.preventDefault();
@@ -1124,7 +1381,7 @@ function wireGiftsViewDelegation() {
     const editM = e.target.closest('[data-edit-meeting]');
     if (editM && view.contains(editM)) {
       const m = (state.meetings || []).find((x) => x.id === editM.dataset.editMeeting);
-      if (m) openMeetingModal(m);
+      if (m) openMeetingModal(m, '');
       return;
     }
     const fab = e.target.closest('#add-gift-fab');
@@ -1161,6 +1418,7 @@ function renderGiftsView() {
     <h2>🎁 禮品庫存</h2>
     ${renderSummaryTable()}
 
+    <button class="add-event-btn top" data-new-meeting="">＋ 新增行程</button>
     ${schedule || '<div class="card muted">還沒有行程或名單。</div>'}
 
     <button class="fab" id="add-gift-fab">＋</button>
@@ -1206,71 +1464,92 @@ function openRecipientModal(name) {
     const fd = new FormData(e.target);
     const sel = fd.get('unit_select');
     const unit = sel === '__custom' ? String(fd.get('unit_custom') || '').trim() : sel;
-    await callServer('recipient.set', { name, unit, note: fd.get('note') || '' });
     closeModal();
-    await refreshAndRender();
+    enqueueOp('recipient.update', { name, unit, note: String(fd.get('note') || '').trim() });
   });
 }
 
-function openMeetingModal(m) {
+function recipientsGroupedByUnit() {
+  const groups = new Map();
+  (state.recipients || []).forEach((r) => {
+    const u = unitOf(r);
+    if (!groups.has(u)) groups.set(u, []);
+    groups.get(u).push(r.name);
+  });
+  return Array.from(groups.keys())
+    .sort((a, b) => unitSortKey(a) - unitSortKey(b) || (a < b ? -1 : 1))
+    .map((u) => ({ unit: u, names: groups.get(u).sort() }));
+}
+
+const EVENT_DATES = ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13', '2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'];
+function dateOptionLabel(dateStr) {
+  const parts = String(dateStr).split('-');
+  const m = Number(parts[1]); const d = Number(parts[2]);
+  const wd = WEEKDAYS[new Date(Number(parts[0]), m - 1, d).getDay()];
+  return `${m}/${d}（週${wd}）`;
+}
+function newMeetingId() {
+  return 'evt-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+function openMeetingModal(m, presetDate) {
   const isEdit = !!m;
   const chosen = new Set(isEdit ? m.attendees || [] : []);
-  const all = (state.recipients || []).map((r) => r.name);
+  const curDate = isEdit ? (m.date || '') : (presetDate || '');
+  const dates = EVENT_DATES.slice();
+  (state.meetings || []).forEach((x) => { if (x.date && dates.indexOf(x.date) === -1) dates.push(x.date); });
+  if (curDate && dates.indexOf(curDate) === -1) dates.push(curDate);
+  dates.sort();
+  const groups = recipientsGroupedByUnit().map((g) => `
+    <div class="unit-head">${escapeHtml(g.unit || '未分類')}</div>
+    ${g.names.map((n) => `<label class="check"><input type="checkbox" value="${escapeHtml(n)}" ${chosen.has(n) ? 'checked' : ''}> ${escapeHtml(n)}</label>`).join('')}`).join('');
   openModal(`
     <h3>${isEdit ? '編輯行程' : '新增行程'}</h3>
     <form id="meeting-form">
       <label>日期</label>
-      <input name="date" type="date" value="${isEdit ? escapeHtml(m.date) : ''}">
+      <select name="date" required>
+        ${curDate ? '' : '<option value="">選擇日期</option>'}
+        ${dates.map((d) => `<option value="${d}" ${d === curDate ? 'selected' : ''}>${dateOptionLabel(d)}</option>`).join('')}
+      </select>
       <label>時間（選填）</label>
       <input name="time" type="time" value="${isEdit ? escapeHtml(m.time) : ''}">
       <label>標題</label>
-      <input name="title" required value="${isEdit ? escapeHtml(m.title) : ''}">
+      <input name="title" required maxlength="100" value="${isEdit ? escapeHtml(m.title) : ''}">
       <label>地點（選填）</label>
-      <input name="place" value="${isEdit ? escapeHtml(m.place) : ''}">
-      <label>備註（選填）</label>
-      <textarea name="note">${isEdit ? escapeHtml(m.note) : ''}</textarea>
-      <label>出席／受贈對象</label>
-      <input id="attendee-filter" placeholder="搜尋姓名">
-      <div id="attendee-list" class="attendee-list">
-        ${all.map((n) => `<label class="check"><input type="checkbox" value="${escapeHtml(n)}" ${chosen.has(n) ? 'checked' : ''}> ${escapeHtml(n)}</label>`).join('')}
-      </div>
+      <input name="place" maxlength="100" value="${isEdit ? escapeHtml(m.place) : ''}">
+      <label>出席／受贈對象（可之後再加）</label>
+      <div id="attendee-list" class="attendee-list">${groups || '<div class="muted small">目前沒有收禮人</div>'}</div>
       <div class="row" style="margin-top:16px;">
         <button type="submit" class="grow">儲存</button>
-        ${isEdit ? '<button type="button" class="danger" id="delete-meeting">刪除</button>' : ''}
+        ${isEdit && m.user_created ? '<button type="button" class="danger" id="delete-meeting">刪除</button>' : ''}
         <button type="button" class="secondary" id="cancel-meeting">取消</button>
       </div>
     </form>
   `);
   $('#cancel-meeting').addEventListener('click', closeModal);
-  $('#attendee-filter').addEventListener('input', (e) => {
-    const f = e.target.value.trim().toLowerCase();
-    $$('#attendee-list label').forEach((lab) => {
-      lab.classList.toggle('hidden', !!f && lab.textContent.toLowerCase().indexOf(f) === -1);
-    });
-  });
   const del = $('#delete-meeting');
-  if (del) del.addEventListener('click', async () => {
-    if (!confirm('確定刪除這個行程？')) return;
-    await callServer('meeting.delete', { id: m.id });
+  if (del) del.addEventListener('click', () => {
+    if (!confirm('確定刪除這個行程？（行程內的人不會被刪除）')) return;
     closeModal();
-    await refreshAndRender();
+    enqueueOp('meeting.remove', { id: m.id });
   });
-  $('#meeting-form').addEventListener('submit', async (e) => {
+  $('#meeting-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const attendees = $$('#attendee-list input:checked').map((el) => el.value);
     const payload = {
-      date: fd.get('date') || '',
-      time: fd.get('time') || '',
-      title: fd.get('title'),
-      place: fd.get('place') || '',
-      note: fd.get('note') || '',
+      date: String(fd.get('date') || ''),
+      time: String(fd.get('time') || ''),
+      title: String(fd.get('title') || '').trim(),
+      place: String(fd.get('place') || '').trim(),
       attendees,
     };
-    if (isEdit) payload.id = m.id;
-    await callServer('meeting.set', payload);
+    if (!payload.title || !payload.date) { showToast('請填寫日期與標題'); return; }
     closeModal();
-    await refreshAndRender();
+    if (isEdit) enqueueOp('meeting.update', Object.assign({ id: m.id }, payload));
+    else enqueueOp('meeting.add', Object.assign({ id: newMeetingId() }, payload));
+    ui.openDays[payload.date] = true;
+    saveOpenDays();
   });
 }
 
@@ -2006,7 +2285,8 @@ $('#tab-budget').addEventListener('click', () => { ui.tab = 'budget'; render(); 
     });
   }
   loadDesiredQty();
+  loadOps();
   refreshAndRender()
-    .then(() => { scheduleTickFlush(0); if (desiredQty.size) scheduleQtyFlush(0); })
+    .then(() => { scheduleTickFlush(0); if (desiredQty.size) scheduleQtyFlush(0); if (pendingOps.length) scheduleOpsFlush(0); })
     .catch((err) => console.error(err));
 })();
